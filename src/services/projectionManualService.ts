@@ -113,13 +113,21 @@ function saveLocalCache(items: ProjectionManualItem[]): void {
   }
 }
 
-function notifyListeners(items: ProjectionManualItem[]): void {
+let lastNotifiedSignature: string | null = null;
+
+function notifyListeners(items: ProjectionManualItem[]): boolean {
   const sorted = sortItems(items);
+  const signature = JSON.stringify(sorted);
+  if (signature === lastNotifiedSignature) {
+    return false;
+  }
+  lastNotifiedSignature = signature;
   latestItems = sorted;
   saveLocalCache(sorted);
   for (const listener of listeners) {
     listener(sorted);
   }
+  return true;
 }
 
 export function sanitizeProjectionManualInput(
@@ -128,6 +136,9 @@ export function sanitizeProjectionManualInput(
   statusWarna: 'PUTIH' | 'HIJAU' | 'MERAH';
   color: BossReportColorStatus;
   keterangan: string;
+  type: string;
+  source: string;
+  status: string;
   createdBy: string;
 } {
   const periode = normalizePeriodMonthKey(input.periode);
@@ -140,6 +151,9 @@ export function sanitizeProjectionManualInput(
     ? Math.max(0, Math.min(BOSS_REPORT_SCHEMA_LIMITS.maxAmount, Math.round(rawAmt)))
     : 0;
   const keterangan = String(input.keterangan ?? '').trim().slice(0, 500);
+  const accountId = input.accountId
+    ? String(input.accountId).trim().slice(0, 128)
+    : undefined;
   const projectId =
     section === 'PROJECT_COST' && input.projectId
       ? String(input.projectId).trim().slice(0, 128)
@@ -153,6 +167,16 @@ export function sanitizeProjectionManualInput(
       ? String(input.vendor).trim().slice(0, 200)
       : undefined;
   const { color, statusWarna } = resolveProjectionManualColor(input.statusWarna, input.color);
+  const type =
+    String(input.type ?? (section === 'CASH_IN' ? 'cash_in' : 'cash_out'))
+      .trim()
+      .slice(0, 64) || (section === 'CASH_IN' ? 'cash_in' : 'cash_out');
+  const rawSource = String(input.source ?? 'Manual').trim().slice(0, 64);
+  const source =
+    !rawSource || rawSource.toLowerCase() === 'manual' ? 'Manual' : rawSource;
+  const defaultStatus =
+    color === 'green' ? 'Paid' : color === 'red' ? 'Pending' : 'Projection';
+  const status = String(input.status ?? defaultStatus).trim().slice(0, 64) || defaultStatus;
   const createdBy = String(input.createdBy ?? '').trim().slice(0, 160);
 
   return {
@@ -161,6 +185,10 @@ export function sanitizeProjectionManualInput(
     namaItem,
     nominal,
     keterangan,
+    ...(accountId ? { accountId } : {}),
+    type,
+    source,
+    status,
     ...(projectId ? { projectId } : {}),
     ...(projectName ? { projectName } : {}),
     ...(vendor ? { vendor } : {}),
@@ -182,12 +210,20 @@ function normalizeProjectionManualItem(
     raw.status_warna ?? raw.statusWarna ?? meta.status_warna,
     raw.color
   );
+  const rawAccId = raw.account_id ?? raw.accountId ?? meta.account_id;
+  const rawType = raw.type ?? meta.type;
+  const rawSource = raw.source ?? meta.source;
+  const rawStatus = raw.status ?? meta.status;
   const clean = sanitizeProjectionManualInput({
     periode: String(raw.periode ?? raw.month_key ?? meta.periode ?? ''),
     section,
     namaItem: String(raw.nama_item ?? raw.namaItem ?? raw.name ?? meta.nama_item ?? ''),
     nominal: Number(raw.nominal ?? raw.amount ?? meta.nominal ?? 0),
     keterangan: unpackedKeterangan || String(meta.keterangan ?? ''),
+    accountId: rawAccId ? String(rawAccId) : undefined,
+    type: rawType ? String(rawType) : undefined,
+    source: rawSource ? String(rawSource) : undefined,
+    status: rawStatus ? String(rawStatus) : undefined,
     projectId:
       raw.project_id ?? raw.projectId ?? meta.project_id
         ? String(raw.project_id ?? raw.projectId ?? meta.project_id)
@@ -210,6 +246,10 @@ function normalizeProjectionManualItem(
     namaItem: clean.namaItem,
     nominal: clean.nominal,
     keterangan: clean.keterangan,
+    ...(clean.accountId ? { accountId: clean.accountId } : {}),
+    type: clean.type,
+    source: clean.source,
+    status: clean.status,
     ...(clean.projectId ? { projectId: clean.projectId } : {}),
     ...(clean.projectName ? { projectName: clean.projectName } : {}),
     ...(clean.vendor ? { vendor: clean.vendor } : {}),
@@ -240,6 +280,10 @@ function toRawDbRecord(
     nama_item: clean.namaItem,
     nominal: clean.nominal,
     keterangan: clean.keterangan,
+    ...(clean.accountId ? { account_id: clean.accountId } : { account_id: null }),
+    type: clean.type,
+    source: clean.source,
+    status: clean.status,
     project_id: clean.section === 'PROJECT_COST' ? clean.projectId ?? null : null,
     project_name: clean.section === 'PROJECT_COST' ? clean.projectName ?? null : null,
     vendor: clean.section === 'PROJECT_COST' ? clean.vendor ?? null : null,
@@ -388,18 +432,40 @@ export function subscribeProjectionManualItems(
   }
 
   let cancelled = false;
+  let hasDeliveredInitial = false;
+  let realtimeTimer: number | null = null;
+  let inFlight: Promise<void> | null = null;
+  let pendingRefetch = false;
 
   const fetchItems = async () => {
     if (cancelled) return;
-    try {
-      const list = await getProjectionManualItems();
-      if (cancelled) return;
-      notifyListeners(list);
-    } catch {
-      if (!cancelled) {
-        onData(latestItems);
-      }
+    if (inFlight) {
+      pendingRefetch = true;
+      return inFlight;
     }
+    inFlight = (async () => {
+      try {
+        const list = await getProjectionManualItems();
+        if (cancelled) return;
+        const changed = notifyListeners(list);
+        if (!changed && !hasDeliveredInitial) {
+          onData(latestItems);
+        }
+        hasDeliveredInitial = true;
+      } catch {
+        if (!cancelled) {
+          onData(latestItems);
+          hasDeliveredInitial = true;
+        }
+      } finally {
+        inFlight = null;
+        if (pendingRefetch && !cancelled) {
+          pendingRefetch = false;
+          void fetchItems();
+        }
+      }
+    })();
+    return inFlight;
   };
 
   void fetchItems();
@@ -410,13 +476,24 @@ export function subscribeProjectionManualItems(
       'postgres_changes',
       { event: '*', schema: 'public', table: TABLE_NAME },
       () => {
-        void fetchItems();
+        if (cancelled) return;
+        if (realtimeTimer !== null) {
+          window.clearTimeout(realtimeTimer);
+        }
+        realtimeTimer = window.setTimeout(() => {
+          realtimeTimer = null;
+          void fetchItems();
+        }, 250);
       }
     )
     .subscribe();
 
   return () => {
     cancelled = true;
+    if (realtimeTimer !== null) {
+      window.clearTimeout(realtimeTimer);
+      realtimeTimer = null;
+    }
     listeners.delete(onData);
     void supabase?.removeChannel(channel);
   };
@@ -437,6 +514,10 @@ export async function createProjectionManualItem(
       namaItem: clean.namaItem,
       nominal: clean.nominal,
       keterangan: clean.keterangan,
+      ...(clean.accountId ? { accountId: clean.accountId } : {}),
+      type: clean.type,
+      source: clean.source,
+      status: clean.status,
       ...(clean.projectId ? { projectId: clean.projectId } : {}),
       ...(clean.projectName ? { projectName: clean.projectName } : {}),
       ...(clean.vendor ? { vendor: clean.vendor } : {}),
@@ -477,6 +558,10 @@ export async function createProjectionManualItem(
         namaItem: clean.namaItem,
         nominal: clean.nominal,
         keterangan: clean.keterangan,
+        ...(clean.accountId ? { accountId: clean.accountId } : {}),
+        type: clean.type,
+        source: clean.source,
+        status: clean.status,
         ...(clean.projectId ? { projectId: clean.projectId } : {}),
         ...(clean.projectName ? { projectName: clean.projectName } : {}),
         ...(clean.vendor ? { vendor: clean.vendor } : {}),
@@ -526,6 +611,10 @@ export async function updateProjectionManualItem(
       namaItem: clean.namaItem,
       nominal: clean.nominal,
       keterangan: clean.keterangan,
+      ...(clean.accountId ? { accountId: clean.accountId } : {}),
+      type: clean.type,
+      source: clean.source,
+      status: clean.status,
       ...(clean.projectId ? { projectId: clean.projectId } : {}),
       ...(clean.projectName ? { projectName: clean.projectName } : {}),
       ...(clean.vendor ? { vendor: clean.vendor } : {}),
@@ -564,6 +653,10 @@ export async function updateProjectionManualItem(
         namaItem: clean.namaItem,
         nominal: clean.nominal,
         keterangan: clean.keterangan,
+        ...(clean.accountId ? { accountId: clean.accountId } : {}),
+        type: clean.type,
+        source: clean.source,
+        status: clean.status,
         ...(clean.projectId ? { projectId: clean.projectId } : {}),
         ...(clean.projectName ? { projectName: clean.projectName } : {}),
         ...(clean.vendor ? { vendor: clean.vendor } : {}),
@@ -609,6 +702,10 @@ export async function updateProjectionManualItemStatus(
     namaItem: existing.namaItem,
     nominal: existing.nominal,
     keterangan: existing.keterangan,
+    accountId: existing.accountId,
+    type: existing.type,
+    source: existing.source ?? 'Manual',
+    status: color === 'green' ? 'Paid' : color === 'red' ? 'Pending' : 'Projection',
     projectId: existing.projectId,
     projectName: existing.projectName,
     vendor: existing.vendor,

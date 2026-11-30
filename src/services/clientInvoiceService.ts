@@ -715,12 +715,20 @@ export function sanitizeClientInvoiceDbPayload(
   return payload;
 }
 
-function notifyListeners(invoices: ClientInvoice[]): void {
+let lastNotifiedSignature: string | null = null;
+
+function notifyListeners(invoices: ClientInvoice[]): boolean {
   const sorted = sortClientInvoices(invoices);
+  const signature = JSON.stringify(sorted);
+  if (signature === lastNotifiedSignature) {
+    return false;
+  }
+  lastNotifiedSignature = signature;
   latestClientInvoices = sorted;
   for (const listener of invoiceListeners) {
     listener(sorted);
   }
+  return true;
 }
 
 export async function getClientInvoices(): Promise<ClientInvoice[]> {
@@ -903,19 +911,43 @@ export function subscribeClientInvoices(
   }
 
   let cancelled = false;
+  let hasDeliveredInitial = false;
+  let realtimeTimer: number | null = null;
+  let inFlight: Promise<void> | null = null;
+  let pendingRefetch = false;
   let activeChannel: ReturnType<SupabaseClient['channel']> | null = null;
 
   const fetchClientInvoices = async () => {
     if (cancelled) return;
-    try {
-      const list = await getClientInvoices();
-      if (cancelled) return;
-      notifyListeners(list);
-    } catch (err) {
-      console.error('[Supabase] subscribeClientInvoices fetch error:', err);
-      if (err instanceof Error) onError(err);
-      if (!cancelled) onData(latestClientInvoices);
+    if (inFlight) {
+      pendingRefetch = true;
+      return inFlight;
     }
+    inFlight = (async () => {
+      try {
+        const list = await getClientInvoices();
+        if (cancelled) return;
+        const changed = notifyListeners(list);
+        if (!changed && !hasDeliveredInitial) {
+          onData(latestClientInvoices);
+        }
+        hasDeliveredInitial = true;
+      } catch (err) {
+        console.error('[Supabase] subscribeClientInvoices fetch error:', err);
+        if (err instanceof Error) onError(err);
+        if (!cancelled) {
+          onData(latestClientInvoices);
+          hasDeliveredInitial = true;
+        }
+      } finally {
+        inFlight = null;
+        if (pendingRefetch && !cancelled) {
+          pendingRefetch = false;
+          void fetchClientInvoices();
+        }
+      }
+    })();
+    return inFlight;
   };
 
   void fetchClientInvoices();
@@ -925,13 +957,24 @@ export function subscribeClientInvoices(
       'postgres_changes',
       { event: '*', schema: 'public', table: TABLE_NAME },
       () => {
-        void fetchClientInvoices();
+        if (cancelled) return;
+        if (realtimeTimer !== null) {
+          window.clearTimeout(realtimeTimer);
+        }
+        realtimeTimer = window.setTimeout(() => {
+          realtimeTimer = null;
+          void fetchClientInvoices();
+        }, 250);
       }
     )
     .subscribe();
 
   return () => {
     cancelled = true;
+    if (realtimeTimer !== null) {
+      window.clearTimeout(realtimeTimer);
+      realtimeTimer = null;
+    }
     invoiceListeners.delete(onData);
     if (activeChannel) {
       void supabase?.removeChannel(activeChannel);

@@ -1,14 +1,25 @@
-import React, { useMemo, useState } from 'react';
-import { Copy } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Copy, X } from 'lucide-react';
 import {
-  createDefaultBossReportMonth,
-  generateBossRowId,
-} from '../services/bossReportService';
+  addAccountAndOpeningBalance,
+  deleteBankAccount,
+  fetchBalances,
+  getCachedBalances,
+  getSelectedBalanceDateLocal,
+  renameBankAccount,
+  saveAllOpeningBalances,
+  saveOpeningBalance as saveOpeningBalanceToBalances,
+  seedDefaultAccountsToBalances,
+  setSelectedBalanceDateLocal,
+  subscribeBalances,
+} from '../services/balanceService';
+import { createDefaultBossReportMonth } from '../services/bossReportService';
 import { BankAccountRow, BossReportMonthData } from '../types/bossReport';
 import { ClientInvoice } from '../types/clientInvoice';
 import { InvestmentAsset } from '../types/investment';
 import { OpexItem } from '../types/opex';
 import { PurchaseOrder } from '../types/po';
+import { ProjectionManualItem } from '../types/projectionManualItem';
 import {
   addMonthsToKey,
   computeBalanceAccountDetails,
@@ -16,7 +27,7 @@ import {
   formatBossMonthFullLabel,
   normalizeMonthKeyYYYYMM,
 } from '../utils/bossReportCalc';
-import { formatIDR, getTodayISODate } from '../utils/format';
+import { formatIDR, getTodayISODate, normalizeToIsoDate } from '../utils/format';
 import { AccountBalanceTableCard } from './AccountBalanceTableCard';
 import { PeriodeSelector } from './PeriodeSelector';
 
@@ -25,6 +36,7 @@ interface AccountBalanceViewProps {
   clientInvoices: ClientInvoice[];
   opexItems?: OpexItem[];
   investments?: InvestmentAsset[];
+  projectionManualItems?: ProjectionManualItem[];
   bossReportMonths: Record<string, BossReportMonthData>;
   selectedMonthKey?: string;
   cutoffPeriod?: string;
@@ -46,11 +58,11 @@ export const AccountBalanceView: React.FC<AccountBalanceViewProps> = ({
   clientInvoices,
   opexItems = [],
   investments = [],
+  projectionManualItems = [],
   bossReportMonths,
   selectedMonthKey: controlledMonthKey,
   cutoffPeriod: controlledCutoffPeriod,
   onChangeMonthKey,
-  onSaveBossReportMonth,
   onBackToProjection,
   onGoToBalance,
   isLoading,
@@ -70,35 +82,119 @@ export const AccountBalanceView: React.FC<AccountBalanceViewProps> = ({
     onChangeMonthKey?.(nextMonthKey);
   };
 
+  const [asOfDate, setAsOfDate] = useState<string>(() => getSelectedBalanceDateLocal());
+  const [liveAccounts, setLiveAccounts] = useState<BankAccountRow[] | null>(
+    () => getCachedBalances()
+  );
+  const [loadingBalances, setLoadingBalances] = useState<boolean>(false);
+
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(
+    null
+  );
+  const toastTimerRef = useRef<number | null>(null);
 
-  const activeMonthData: BossReportMonthData = useMemo(
+  const showToast = useCallback((type: 'success' | 'error', text: string) => {
+    setToast({ type, text });
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+    }, 5500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const baseMonthData: BossReportMonthData = useMemo(
     () => bossReportMonths[selectedMonthKey] ?? createDefaultBossReportMonth(selectedMonthKey),
     [bossReportMonths, selectedMonthKey]
   );
+
+  const hasLiveAccountsRef = useRef(liveAccounts !== null);
+  hasLiveAccountsRef.current = liveAccounts !== null;
+
+  const loadBalancesFromSupabase = useCallback(async () => {
+    if (!hasLiveAccountsRef.current) {
+      setLoadingBalances(true);
+    }
+    try {
+      const res = await fetchBalances();
+      setLiveAccounts(res.accounts);
+      setErrorMsg(null);
+      return res;
+    } catch (err) {
+      console.error('[AccountBalanceView] Gagal memuat tabel balances:', err);
+      const message = err instanceof Error ? err.message : String(err);
+      const fullErr = `Gagal: ${message}`;
+      setErrorMsg(fullErr);
+      showToast('error', fullErr);
+      return null;
+    } finally {
+      setLoadingBalances(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    const unsub = subscribeBalances((snapshot) => {
+      if (snapshot.accounts !== null) {
+        setLiveAccounts(snapshot.accounts);
+      }
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    void loadBalancesFromSupabase();
+  }, [loadBalancesFromSupabase]);
+
+  const effectiveMonthData: BossReportMonthData = useMemo(() => {
+    // Sumber data tunggal: tabel `balances` (jika 0 records -> list kosong [])
+    const accountsToUse = liveAccounts ?? [];
+    const sum = accountsToUse.reduce(
+      (s, a) => s + (Number.isFinite(a.balance) ? a.balance : 0),
+      0
+    );
+    const { manualOpeningBalance: _ignored, ...rest } = baseMonthData;
+    void _ignored;
+    return {
+      ...rest,
+      asOfDate,
+      accounts: accountsToUse,
+      // Pastikan saat total saldo di tabel balances = 0, tidak menimpa dari bulan lalu
+      ...(sum === 0 ? { manualOpeningBalance: 0 } : {}),
+    };
+  }, [baseMonthData, liveAccounts, asOfDate]);
 
   const viewModel = useMemo(
     () =>
       computeBossReportViewModel(
         selectedMonthKey,
-        activeMonthData,
+        effectiveMonthData,
         orders,
         clientInvoices,
         opexItems,
         investments,
         bossReportMonths,
-        { cutoffPeriod }
+        { cutoffPeriod, projectionManualItems }
       ),
     [
       selectedMonthKey,
-      activeMonthData,
+      effectiveMonthData,
       orders,
       clientInvoices,
       opexItems,
       investments,
       bossReportMonths,
       cutoffPeriod,
+      projectionManualItems,
     ]
   );
 
@@ -107,142 +203,194 @@ export const AccountBalanceView: React.FC<AccountBalanceViewProps> = ({
     [viewModel]
   );
 
-  const persistMonth = (updater: (prev: BossReportMonthData) => BossReportMonthData) => {
-    if (!onSaveBossReportMonth) return;
-    const rawSum = activeMonthData.accounts.reduce(
-      (sum, acc) => sum + (Number.isFinite(acc.balance) ? acc.balance : 0),
-      0
-    );
-    const baseData: BossReportMonthData =
-      activeMonthData.manualOpeningBalance === undefined &&
-      rawSum === 0 &&
-      viewModel.hasPreviousMonthData
-        ? {
-            ...activeMonthData,
-            accounts: balanceAccounts.map((acc) => ({
-              id: acc.id,
-              name: acc.name,
-              balance: acc.openingBalance,
-              ...(acc.isPrimary ? { isPrimary: true } : {}),
-            })),
-          }
-        : activeMonthData;
+  const handleUpdateAsOfDate = async (nextDate: string): Promise<boolean> => {
+    const cleanDate = normalizeToIsoDate(nextDate);
+    if (!cleanDate) {
+      const msg = 'Format tanggal saldo rekening tidak valid.';
+      setErrorMsg(`Gagal: ${msg}`);
+      showToast('error', `Gagal: ${msg}`);
+      throw new Error(msg);
+    }
 
-    const next = updater(baseData);
-    void onSaveBossReportMonth(next).catch((err) => {
-      setErrorMsg(
-        err instanceof Error
-          ? `Gagal menyimpan perubahan saldo rekening: ${err.message}`
-          : 'Gagal menyimpan perubahan saldo rekening ke database.'
-      );
-    });
+    try {
+      setErrorMsg(null);
+      setSelectedBalanceDateLocal(cleanDate);
+      setAsOfDate(cleanDate);
+      // Tabel balances tidak memiliki kolom date: tetap SELECT tanpa filter tanggal
+      const res = await fetchBalances();
+      setLiveAccounts(res.accounts);
+      setFeedback(`Label tanggal diubah ke Per ${cleanDate} (menampilkan saldo terbaru dari balances).`);
+      showToast('success', 'Tanggal tampilan berhasil diperbarui.');
+      window.setTimeout(() => setFeedback(null), 3500);
+      return true;
+    } catch (err) {
+      console.error('[AccountBalanceView] handleUpdateAsOfDate error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const fullErr = `Gagal: ${errMsg}`;
+      setErrorMsg(fullErr);
+      showToast('error', fullErr);
+      throw new Error(fullErr);
+    }
   };
 
-  const handleUpdateAsOfDate = (nextDate: string) => {
-    if (!nextDate) return;
-    persistMonth((prev) => ({ ...prev, asOfDate: nextDate }));
+  const saveOpeningBalance = async (
+    accId: string,
+    nextBalance: number
+  ): Promise<boolean> => {
+    if (!canEdit) return false;
+    const targetAcc = balanceAccounts.find((a) => a.id === accId);
+    if (!targetAcc) {
+      const fullErr = 'Gagal: Rekening tidak ditemukan di daftar balances.';
+      setErrorMsg(fullErr);
+      showToast('error', fullErr);
+      throw new Error(fullErr);
+    }
+
+    try {
+      setErrorMsg(null);
+      const refreshed = await saveOpeningBalanceToBalances({
+        accountId: accId,
+        accountName: targetAcc.name,
+        openingBalance: nextBalance,
+      });
+      setLiveAccounts(refreshed.accounts);
+      const msg = `Saldo Awal ${targetAcc.name} berhasil disimpan.`;
+      setFeedback(msg);
+      showToast('success', msg);
+      window.setTimeout(() => setFeedback(null), 3500);
+      return true;
+    } catch (error) {
+      console.error('[AccountBalanceView] saveOpeningBalance error:', error);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      const fullErr = `Gagal: ${errMsg}`;
+      setErrorMsg(fullErr);
+      showToast('error', fullErr);
+      throw new Error(fullErr);
+    }
   };
 
-  const handleUpdateAccount = (
+  const handleSaveOpeningBalance = async (
     accId: string,
     patch: Partial<Pick<BankAccountRow, 'name' | 'balance'>>
-  ) => {
-    persistMonth((prev) => {
-      const prevDisplayed =
-        balanceAccounts.find((a) => a.id === accId)?.openingBalance ?? 0;
-      const nextAccounts = prev.accounts.map((acc) =>
-        acc.id === accId ? { ...acc, ...patch } : acc
-      );
-      if (patch.balance !== undefined) {
-        if (prev.manualOpeningBalance !== undefined) {
-          const delta = patch.balance - prevDisplayed;
-          return {
-            ...prev,
-            accounts: nextAccounts,
-            manualOpeningBalance: Math.round(prev.manualOpeningBalance + delta),
-          };
-        }
-        const nextSum = nextAccounts.reduce(
-          (sum, acc) => sum + (Number.isFinite(acc.balance) ? acc.balance : 0),
-          0
-        );
-        if (nextSum === 0 && viewModel.hasPreviousMonthData) {
-          return {
-            ...prev,
-            accounts: nextAccounts,
-            manualOpeningBalance: 0,
-          };
-        }
-      }
-      return {
-        ...prev,
-        accounts: nextAccounts,
-      };
-    });
-  };
+  ): Promise<boolean> => {
+    if (!canEdit) return false;
 
-  const handleAddAccount = (name: string, balance: number) => {
-    persistMonth((prev) => {
-      const nextAccounts: BankAccountRow[] = [
-        ...prev.accounts,
-        {
-          id: generateBossRowId('acc'),
-          name,
-          balance,
-          ...(prev.accounts.length === 0 ? { isPrimary: true } : {}),
-        },
-      ];
-      if (prev.manualOpeningBalance !== undefined) {
-        return {
-          ...prev,
-          accounts: nextAccounts,
-          manualOpeningBalance: Math.round(prev.manualOpeningBalance + balance),
-        };
-      }
-      return {
-        ...prev,
-        accounts: nextAccounts,
-      };
-    });
-  };
+    if (patch.balance !== undefined) {
+      return saveOpeningBalance(accId, patch.balance);
+    }
 
-  const handleDeleteAccount = (accId: string) => {
-    persistMonth((prev) => {
+    if (patch.name !== undefined) {
       const targetAcc = balanceAccounts.find((a) => a.id === accId);
-      const removedBal = targetAcc?.openingBalance ?? 0;
-      const filtered = prev.accounts.filter((acc) => acc.id !== accId);
-      const hasPrimary = filtered.some((acc) => acc.isPrimary);
-      const nextAccounts =
-        !hasPrimary && filtered.length > 0
-          ? filtered.map((acc, idx) => (idx === 0 ? { ...acc, isPrimary: true } : acc))
-          : filtered;
+      const oldName = targetAcc?.name ?? '';
+      try {
+        setErrorMsg(null);
+        const refreshed = await renameBankAccount({
+          accountId: accId,
+          oldName,
+          newName: patch.name,
+        });
+        setLiveAccounts(refreshed.accounts);
+        const msg = 'Nama rekening berhasil diperbarui.';
+        setFeedback(msg);
+        showToast('success', msg);
+        window.setTimeout(() => setFeedback(null), 3500);
+        return true;
+      } catch (error) {
+        console.error('[AccountBalanceView] renameBankAccount error:', error);
+        const errMsg = error instanceof Error ? error.message : String(error);
+        const fullErr = `Gagal: ${errMsg}`;
+        setErrorMsg(fullErr);
+        showToast('error', fullErr);
+        throw new Error(fullErr);
+      }
+    }
 
-      if (prev.manualOpeningBalance !== undefined) {
-        return {
-          ...prev,
-          accounts: nextAccounts,
-          manualOpeningBalance: Math.round(prev.manualOpeningBalance - removedBal),
-        };
-      }
-      const nextSum = nextAccounts.reduce(
-        (sum, acc) => sum + (Number.isFinite(acc.balance) ? acc.balance : 0),
-        0
-      );
-      if (nextSum === 0 && viewModel.hasPreviousMonthData) {
-        return {
-          ...prev,
-          accounts: nextAccounts,
-          manualOpeningBalance: 0,
-        };
-      }
-      return {
-        ...prev,
-        accounts: nextAccounts,
-      };
-    });
+    return false;
   };
 
-  const handleCopyPreviousMonth = () => {
+  const handleAddAccount = async (
+    name: string,
+    balance: number
+  ): Promise<boolean> => {
+    if (!canEdit) return false;
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      const msg = 'Gagal: Nama rekening wajib diisi.';
+      setErrorMsg(msg);
+      showToast('error', msg);
+      throw new Error(msg);
+    }
+
+    try {
+      setErrorMsg(null);
+      const refreshed = await addAccountAndOpeningBalance({
+        name: trimmedName,
+        openingBalance: balance,
+      });
+      setLiveAccounts(refreshed.accounts);
+      const msg = `Rekening "${trimmedName}" berhasil ditambahkan.`;
+      setFeedback(msg);
+      showToast('success', msg);
+      window.setTimeout(() => setFeedback(null), 3500);
+      return true;
+    } catch (error) {
+      console.error('[AccountBalanceView] handleAddAccount error:', error);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      const fullErr = `Gagal: ${errMsg}`;
+      setErrorMsg(fullErr);
+      showToast('error', fullErr);
+      throw new Error(fullErr);
+    }
+  };
+
+  const handleSeedDefaultAccounts = async (): Promise<boolean> => {
+    if (!canEdit) return false;
+    try {
+      setErrorMsg(null);
+      const refreshed = await seedDefaultAccountsToBalances();
+      setLiveAccounts(refreshed.accounts);
+      const msg = '5 rekening default berhasil disimpan ke tabel balances.';
+      setFeedback(msg);
+      showToast('success', msg);
+      window.setTimeout(() => setFeedback(null), 3500);
+      return true;
+    } catch (error) {
+      console.error('[AccountBalanceView] handleSeedDefaultAccounts error:', error);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      const fullErr = `Gagal: ${errMsg}`;
+      setErrorMsg(fullErr);
+      showToast('error', fullErr);
+      throw new Error(fullErr);
+    }
+  };
+
+  const handleDeleteAccount = async (accId: string): Promise<boolean> => {
+    if (!canEdit) return false;
+    const targetAcc = balanceAccounts.find((a) => a.id === accId);
+    try {
+      setErrorMsg(null);
+      const refreshed = await deleteBankAccount({
+        accountId: accId,
+        accountName: targetAcc?.name ?? '',
+      });
+      setLiveAccounts(refreshed.accounts);
+      const msg = 'Rekening berhasil dihapus.';
+      setFeedback(msg);
+      showToast('success', msg);
+      window.setTimeout(() => setFeedback(null), 3500);
+      return true;
+    } catch (error) {
+      console.error('[AccountBalanceView] handleDeleteAccount error:', error);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      const fullErr = `Gagal: ${errMsg}`;
+      setErrorMsg(fullErr);
+      showToast('error', fullErr);
+      throw new Error(fullErr);
+    }
+  };
+
+  const handleCopyPreviousMonth = async () => {
+    if (!canEdit) return;
     const prevKey = addMonthsToKey(selectedMonthKey, -1);
     const prevMonth = bossReportMonths[prevKey];
     const prevLabel = formatBossMonthFullLabel(prevKey);
@@ -265,28 +413,55 @@ export const AccountBalanceView: React.FC<AccountBalanceViewProps> = ({
       return;
     }
 
-    const copiedAccounts: BankAccountRow[] = prevEndingAccounts.map((acc) => ({
-      id: acc.id,
-      name: acc.name,
-      balance: acc.endingBalance,
-      ...(acc.isPrimary ? { isPrimary: true } : {}),
-    }));
+    const copiedAccounts: BankAccountRow[] =
+      prevEndingAccounts.length > 0
+        ? prevEndingAccounts.map((acc) => ({
+            id: acc.id,
+            name: acc.name,
+            balance: acc.endingBalance,
+            ...(acc.isPrimary ? { isPrimary: true } : {}),
+          }))
+        : (liveAccounts ?? []).map((acc, idx) => ({
+            ...acc,
+            balance: idx === 0 ? prevEndingRealisasi : 0,
+          }));
 
-    persistMonth((prev) => ({
-      ...prev,
-      manualOpeningBalance: prevEndingRealisasi,
-      accounts: copiedAccounts,
-    }));
+    if (copiedAccounts.length === 0) {
+      const msg = 'Gagal: Belum ada rekening di tabel balances. Tambahkan rekening terlebih dahulu.';
+      setErrorMsg(msg);
+      showToast('error', msg);
+      return;
+    }
 
-    setFeedback(
-      `Saldo Akhir ${prevLabel} (${formatSignedCurrency(
+    try {
+      setErrorMsg(null);
+      const refreshed = await saveAllOpeningBalances(copiedAccounts);
+      setLiveAccounts(refreshed.accounts);
+      const msg = `Saldo Akhir ${prevLabel} (${formatSignedCurrency(
         prevEndingRealisasi
-      )}) disalin menjadi Saldo Awal ${viewModel.monthFullLabel} per rekening.`
-    );
-    window.setTimeout(() => setFeedback(null), 4500);
+      )}) disalin ke tabel balances.`;
+      setFeedback(msg);
+      showToast('success', msg);
+      window.setTimeout(() => setFeedback(null), 4500);
+    } catch (error) {
+      console.error('[AccountBalanceView] handleCopyPreviousMonth error:', error);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      const fullErr = `Gagal: ${errMsg}`;
+      setErrorMsg(fullErr);
+      showToast('error', fullErr);
+    }
   };
 
-  if (isLoading) {
+  const showInitialSkeleton =
+    (isLoading &&
+      orders.length === 0 &&
+      clientInvoices.length === 0 &&
+      opexItems.length === 0 &&
+      investments.length === 0 &&
+      liveAccounts === null) ||
+    (loadingBalances && liveAccounts === null);
+
+  if (showInitialSkeleton) {
     return (
       <div className="space-y-4">
         <div className="h-14 bg-white border border-slate-200 rounded-xl animate-pulse" />
@@ -297,7 +472,7 @@ export const AccountBalanceView: React.FC<AccountBalanceViewProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Compact Period Bar (No Download / Bagikan buttons) */}
+      {/* Compact Period Bar */}
       <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <PeriodeSelector
           monthKey={selectedMonthKey}
@@ -308,9 +483,9 @@ export const AccountBalanceView: React.FC<AccountBalanceViewProps> = ({
         {canEdit && (
           <button
             type="button"
-            onClick={handleCopyPreviousMonth}
+            onClick={() => void handleCopyPreviousMonth()}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Salin Saldo Akhir bulan lalu menjadi Saldo Awal bulan ini per rekening"
+            title="Salin Saldo Akhir bulan lalu menjadi Saldo Awal per rekening"
           >
             <Copy className="w-3.5 h-3.5" />
             Copy Bulan Lalu
@@ -348,18 +523,47 @@ export const AccountBalanceView: React.FC<AccountBalanceViewProps> = ({
       )}
 
       <AccountBalanceTableCard
-        asOfDate={viewModel.asOfDate}
+        asOfDate={asOfDate}
         accounts={balanceAccounts}
         totalOpeningBalance={viewModel.saldoAwal}
         totalEndingBalance={viewModel.endingBalanceRealisasi}
         isBossMode={!canEdit}
         onUpdateAsOfDate={handleUpdateAsOfDate}
-        onUpdateAccount={handleUpdateAccount}
+        onUpdateAccount={handleSaveOpeningBalance}
         onAddAccount={handleAddAccount}
         onDeleteAccount={handleDeleteAccount}
+        onSeedDefaultAccounts={handleSeedDefaultAccounts}
         onBackToProjection={onBackToProjection}
         onGoToBalance={onGoToBalance}
       />
+
+      {toast && (
+        <div className="fixed bottom-5 right-5 z-[60] max-w-md pointer-events-auto">
+          <div
+            role="status"
+            className={`flex items-start gap-2.5 px-4 py-3 rounded-xl shadow-lg border text-xs font-semibold ${
+              toast.type === 'success'
+                ? 'bg-emerald-900 text-white border-emerald-700'
+                : 'bg-red-700 text-white border-red-600'
+            }`}
+          >
+            {toast.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-red-200 shrink-0 mt-0.5" />
+            )}
+            <span className="flex-1 leading-relaxed break-words">{toast.text}</span>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              aria-label="Tutup notifikasi"
+              className="p-0.5 rounded hover:bg-white/15 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

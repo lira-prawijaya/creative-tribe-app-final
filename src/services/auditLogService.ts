@@ -219,11 +219,19 @@ function normalizeAuditLog(raw: Record<string, unknown>, fallbackId: string): Au
   };
 }
 
-function notifyListeners(logs: AuditLogEntry[]): void {
+let lastNotifiedSignature: string | null = null;
+
+function notifyListeners(logs: AuditLogEntry[]): boolean {
+  const signature = JSON.stringify(logs);
+  if (signature === lastNotifiedSignature) {
+    return false;
+  }
+  lastNotifiedSignature = signature;
   latestLogs = logs;
   for (const listener of listeners) {
     listener(logs);
   }
+  return true;
 }
 
 export async function getAuditLogs(maxItems = MAX_LOGS): Promise<AuditLogEntry[]> {
@@ -269,17 +277,41 @@ export function subscribeAuditLogs(
   }
 
   let cancelled = false;
+  let hasDeliveredInitial = false;
+  let realtimeTimer: number | null = null;
+  let inFlight: Promise<void> | null = null;
+  let pendingRefetch = false;
 
   const fetchAuditLogs = async () => {
     if (cancelled) return;
-    try {
-      const list = await getAuditLogs(maxItems);
-      if (cancelled) return;
-      notifyListeners(list);
-    } catch (err) {
-      if (onError && err instanceof Error) onError(err);
-      if (!cancelled) onData(latestLogs);
+    if (inFlight) {
+      pendingRefetch = true;
+      return inFlight;
     }
+    inFlight = (async () => {
+      try {
+        const list = await getAuditLogs(maxItems);
+        if (cancelled) return;
+        const changed = notifyListeners(list);
+        if (!changed && !hasDeliveredInitial) {
+          onData(latestLogs);
+        }
+        hasDeliveredInitial = true;
+      } catch (err) {
+        if (onError && err instanceof Error) onError(err);
+        if (!cancelled) {
+          onData(latestLogs);
+          hasDeliveredInitial = true;
+        }
+      } finally {
+        inFlight = null;
+        if (pendingRefetch && !cancelled) {
+          pendingRefetch = false;
+          void fetchAuditLogs();
+        }
+      }
+    })();
+    return inFlight;
   };
 
   void fetchAuditLogs();
@@ -290,13 +322,24 @@ export function subscribeAuditLogs(
       'postgres_changes',
       { event: '*', schema: 'public', table: TABLE_NAME },
       () => {
-        void fetchAuditLogs();
+        if (cancelled) return;
+        if (realtimeTimer !== null) {
+          window.clearTimeout(realtimeTimer);
+        }
+        realtimeTimer = window.setTimeout(() => {
+          realtimeTimer = null;
+          void fetchAuditLogs();
+        }, 350);
       }
     )
     .subscribe();
 
   return () => {
     cancelled = true;
+    if (realtimeTimer !== null) {
+      window.clearTimeout(realtimeTimer);
+      realtimeTimer = null;
+    }
     listeners.delete(onData);
     void supabase?.removeChannel(channel);
   };

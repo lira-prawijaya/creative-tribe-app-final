@@ -22,7 +22,10 @@ import {
 } from '../types/investment';
 import { mapOpexDbFieldsToColor, OpexItem, OpexPaymentStatus } from '../types/opex';
 import { PurchaseOrder } from '../types/po';
-import { ProjectionManualItem } from '../types/projectionManualItem';
+import {
+  ProjectionManualItem,
+  ProjectionManualSection,
+} from '../types/projectionManualItem';
 import {
   getClientInvoiceEffectiveStatus,
   resolveClientInvoiceBreakdown,
@@ -39,6 +42,7 @@ import {
 } from './format';
 import {
   buildInvestmentSchedule,
+  computeFullBalloonTotalInterest,
   computeInvestmentPortfolioTotals,
   computeMonthlyInterestForBalance,
   computeMonthlyLateFeeForBalance,
@@ -64,6 +68,7 @@ export interface BossReportComputedRow {
   section: BossReportSectionKey;
   sourceCategory: BossReportSourceCategory;
   cashInSource?: CashInSourceKind;
+  source?: string;
   originMonthKey: string;
   sourceMonthKey?: string;
   fromMonthKey?: string;
@@ -474,12 +479,16 @@ function mapManualItems(
 
 function mapProjectionManualItemsToRows(
   items: ProjectionManualItem[] | undefined,
-  targetSection: 'INVESTMENT' | 'PROJECT_COST',
+  targetSection: ProjectionManualSection,
   monthKey: string
 ): BossReportComputedRow[] {
   if (!items || items.length === 0) return [];
   const sectionKey: BossReportSectionKey =
-    targetSection === 'INVESTMENT' ? 'investment' : 'projectCost';
+    targetSection === 'CASH_IN'
+      ? 'cashIn'
+      : targetSection === 'INVESTMENT'
+      ? 'investment'
+      : 'projectCost';
 
   return items
     .filter((item) => item.periode === monthKey && item.section === targetSection)
@@ -493,7 +502,10 @@ function mapProjectionManualItemsToRows(
           : item.color === 'red' || item.statusWarna === 'MERAH'
           ? 'red'
           : 'white';
-      const projectedAmount = color === 'red' ? 0 : amount;
+      const { projectedAmount, realisasiAmount } = computeProjectedAndRealisasi(
+        amount,
+        color
+      );
       const subtitleParts = [
         'Manual - Sekali Pakai · Non Rutin',
         targetSection === 'PROJECT_COST' && item.projectName
@@ -516,13 +528,18 @@ function mapProjectionManualItemsToRows(
         isAuto: false,
         section: sectionKey,
         sourceCategory: 'manual',
+        ...(targetSection === 'CASH_IN'
+          ? { cashInSource: 'manual' as const }
+          : {}),
+        source: item.source || 'Manual',
+        ...(item.accountId ? { accountId: item.accountId } : {}),
         originMonthKey: monthKey,
         sourceMonthKey: monthKey,
         subtitle: subtitleParts.join(' · '),
         name: item.namaItem,
         amount,
         projectedAmount,
-        realisasiAmount: 0,
+        realisasiAmount,
         color,
         hasCustomOverride: false,
       };
@@ -704,6 +721,7 @@ export function computeBossReportViewModel(
       allBossReportMonths,
       {
         todayISO: options?.todayISO,
+        projectionManualItems: options?.projectionManualItems,
         _cache: histCache,
         _histCache: histCache,
         _visiting: visiting,
@@ -1000,12 +1018,14 @@ export function computeBossReportViewModel(
     })
     .filter((r): r is BossReportComputedRow => r !== null);
 
-  const manualCashInRows = mapManualItems(
-    monthData.cashInManual,
-    'cim',
-    'cashIn',
-    monthKey
-  );
+  const manualCashInRows = [
+    ...mapManualItems(monthData.cashInManual, 'cim', 'cashIn', monthKey),
+    ...mapProjectionManualItemsToRows(
+      options?.projectionManualItems,
+      'CASH_IN',
+      monthKey
+    ),
+  ];
 
   // 2. Cash Out Group A: Operasional dari tabel opex (+ Pending origin history)
   const autoOpexRows: BossReportComputedRow[] = opexItems
@@ -1379,10 +1399,13 @@ export function computeBossReportViewModel(
       // 2) Bunga Per Bulan TETAP BERJALAN muncul setiap bulan berikutnya selama Pokok belum lunas!
       const firstInstallmentMonthKey = getFirstInstallmentMonthKey(asset);
       const contractStartMonthKey = getEffectiveAssetStartDate(asset).slice(0, 7);
-      const minPaidCheckMonthKey =
-        asset.paymentMethod === 'BALLOON'
-          ? contractStartMonthKey || firstInstallmentMonthKey || effectiveEndMonthKey
-          : lastScheduleMonthKey || effectiveEndMonthKey;
+      const isBalloon = asset.paymentMethod === 'BALLOON';
+      const isFullBalloon = asset.paymentMethod === 'FULL_BALLOON';
+      const minPaidCheckMonthKey = isBalloon
+        ? contractStartMonthKey || firstInstallmentMonthKey || effectiveEndMonthKey
+        : isFullBalloon
+        ? effectiveEndMonthKey || lastScheduleMonthKey
+        : lastScheduleMonthKey || effectiveEndMonthKey;
 
       const paidBeforeViaProjection =
         minPaidCheckMonthKey
@@ -1405,11 +1428,10 @@ export function computeBossReportViewModel(
           ? fallbackAssetPrincipal
           : 0;
 
-      const isBalloon = asset.paymentMethod === 'BALLOON';
-
       // Cutoff untuk metode Pokok + Bunga (ANUITAS):
       // 1 angsuran = 1 paket Pokok Angsuran + Bunga/Denda. Angsuran sebelum Periode Projection dianggap lunas (tidak tampil).
       // Untuk Pokok di Akhir (BALLOON), Pokok tetap ditagih FULL sampai Lunas, dan Bunga/Denda dihitung jika periode >= Cutoff.
+      // Untuk Bunga + Pokok di Akhir (FULL_BALLOON), hanya muncul 1x di bulan Jatuh Tempo (tanpa carry-over bulanan).
       const principalCarryOverDue = Boolean(
         isBalloon &&
           effectivePrincipalForMonth > 0 &&
@@ -1456,16 +1478,27 @@ export function computeBossReportViewModel(
         hasOngoingInterestDue,
       };
     })
-    .filter((entry) =>
-      Boolean(
+    .filter((entry) => {
+      if (entry.asset.paymentMethod === 'FULL_BALLOON') {
+        const row = entry.installment;
+        const hasMaturityOrBonus = Boolean(
+          row && (row.principalPaid > 0 || row.interestPaid > 0 || row.bonusPaid > 0)
+        );
+        return Boolean(
+          hasMaturityOrBonus ||
+            (entry.hasPaidAnyOverrideThisMonth && !entry.paidBeforeViaProjection) ||
+            entry.hasPendingAnyOverrideThisMonth
+        );
+      }
+      return Boolean(
         entry.installment ||
           (entry.asset.paymentMethod === 'BALLOON' && entry.interestInstallment) ||
           entry.principalCarryOverDue ||
           entry.hasOngoingInterestDue ||
           (entry.hasPaidAnyOverrideThisMonth && !entry.paidBeforeViaProjection) ||
           entry.hasPendingAnyOverrideThisMonth
-      )
-    );
+      );
+    });
 
   const autoInvestmentRows: BossReportComputedRow[] = [];
   const emittedInvestmentSourceIds = new Set<string>();
@@ -1658,6 +1691,226 @@ export function computeBossReportViewModel(
             investmentComponent: 'principal',
             investmentInstallmentNumber: instNumber,
             investmentInstallmentMonthKey: instMKAngsuran,
+            hasCustomOverride: Boolean(
+              ov &&
+                (ov.hasCustomName ||
+                  ov.hasCustomAmount ||
+                  ov.hasCustomColor ||
+                  ov.hasCustomRealisasi)
+            ),
+          });
+        }
+      }
+
+      // ROW BONUS (jika ada Bonus cair di bulan ini)
+      if (
+        installment &&
+        installment.bonusPaid > 0 &&
+        !rescheduledInBonusAssetIds.has(asset.id)
+      ) {
+        const sourceId = `inv_bonus_${asset.id}`;
+        const ov = overrideMap.get(sourceId);
+        const isBonusPaidSource = Boolean(
+          asset.status === 'Lunas' || installment.isBonusPaid || bonusCompState.isPaid
+        );
+        const sourceDefault: BossReportColorStatus = isBonusPaidSource
+          ? 'green'
+          : bonusCompState.isPending
+          ? 'red'
+          : 'white';
+        const { color, rescheduledToMonth } = resolveOverrideColor(
+          ov,
+          sourceDefault,
+          bonusCompState.isPending ? bonusCompState.rescheduledToMonth : undefined
+        );
+        const bonusDateISO = getEffectiveAssetBonusDate(asset);
+        const rateLabel =
+          asset.bonusInputType === 'PERCENT' ? `(${asset.bonusRate || 0}%)` : '';
+        const defaultName = formatInvestmentProjectionName('Bonus', asset, rateLabel);
+        const isMovedOut = Boolean(
+          color === 'red' && rescheduledToMonth && rescheduledToMonth !== monthKey
+        );
+        const rescheduledOutLabel =
+          isMovedOut && rescheduledToMonth
+            ? `DIPENDING KE ${formatBossMonthFullLabel(rescheduledToMonth)}`
+            : undefined;
+        const subtitle = `Otomatis Bonus Investment · ${investorSubtitleNote} · Cair ${formatDDMMMYYYY(
+          bonusDateISO
+        )}${color === 'green' ? ' · Paid' : ''}${
+          rescheduledOutLabel ? ` · ${rescheduledOutLabel}` : ''
+        }`;
+
+        const name = ov?.hasCustomName && ov.name ? ov.name : defaultName;
+        const amount = ov?.hasCustomAmount ? ov.amount : installment.bonusPaid;
+        const sourceRealisasiBonus =
+          asset.monthRealisasi?.[`${monthKey}__bonus`] ??
+          asset.monthRealisasi?.[`${installment.monthKey}__bonus`];
+        const { projectedAmount, realisasiAmount } = computeProjectedAndRealisasi(
+          amount,
+          color,
+          isMovedOut,
+          ov?.hasCustomRealisasi
+            ? (ov.realisasiAmount ?? ov.actual_amount)
+            : sourceRealisasiBonus
+        );
+
+        emittedInvestmentSourceIds.add(sourceId);
+        autoInvestmentRows.push({
+          rowKey: sourceId,
+          sourceId,
+          isAuto: true,
+          section: 'investment',
+          sourceCategory: 'investment',
+          originMonthKey: monthKey,
+          sourceMonthKey: monthKey,
+          rescheduledToMonth: isMovedOut ? rescheduledToMonth : undefined,
+          rescheduledOutLabel,
+          dueISO: bonusDateISO,
+          subtitle,
+          name,
+          amount,
+          projectedAmount,
+          realisasiAmount,
+          color,
+          investmentAssetId: asset.id,
+          investmentComponent: 'bonus',
+          investmentInstallmentNumber: installment.installmentNumber,
+          investmentInstallmentMonthKey: installment.monthKey,
+          hasCustomOverride: Boolean(
+            ov &&
+              (ov.hasCustomName ||
+                ov.hasCustomAmount ||
+                ov.hasCustomColor ||
+                ov.hasCustomRealisasi)
+          ),
+        });
+      }
+      continue;
+    }
+
+    // KHUSUS BUNGA + POKOK DI AKHIR (FULL_BALLOON):
+    // Hanya muncul 1x di bulan Jatuh Tempo sebesar Pokok + Akumulasi Bunga Simple.
+    if (asset.paymentMethod === 'FULL_BALLOON') {
+      const hasMaturityPaymentHere = Boolean(
+        installment &&
+          !installment.isBonusOnlyRow &&
+          (installment.principalPaid > 0 || installment.interestPaid > 0)
+      );
+      const sourceId = `inv_asset_${asset.id}`;
+      const ov = overrideMap.get(sourceId) ?? overrideMap.get(`inv_int_${asset.id}`);
+      const hasCustomMaturityOverride = Boolean(ov?.hasCustomAmount && ov.amount > 0);
+
+      if (!settledInEarlierMonth && (hasMaturityPaymentHere || hasCustomMaturityOverride)) {
+        const isPaidSource = Boolean(
+          asset.status === 'Lunas' ||
+            installment?.isPrincipalPaid ||
+            principalCompState.isPaid
+        );
+        const sourceDefault: BossReportColorStatus = isPaidSource
+          ? 'green'
+          : principalCompState.isPending
+          ? 'red'
+          : 'white';
+        const { color, rescheduledToMonth } = resolveOverrideColor(
+          ov,
+          sourceDefault,
+          principalCompState.isPending ? principalCompState.rescheduledToMonth : undefined
+        );
+
+        const totalSimpleInterest =
+          installment?.regularInterest ??
+          computeFullBalloonTotalInterest({
+            principalAmount: asset.principalAmount,
+            interestInputType: asset.interestInputType,
+            monthlyInterestAmount: asset.monthlyInterestAmount,
+            monthlyInterestRate: asset.monthlyInterestRate,
+            tenorMonths: asset.tenorMonths,
+          });
+        const principalPart = Math.round(
+          installment?.principalPaid ?? asset.principalAmount
+        );
+        const interestOrFeePart = installment?.isLate
+          ? Math.round(installment.lateFeeAmount)
+          : Math.round(installment?.interestPaid ?? totalSimpleInterest);
+        const baseFullBalloonAmount = principalPart + interestOrFeePart;
+
+        if (baseFullBalloonAmount > 0 || hasCustomMaturityOverride) {
+          const dueISOFullBalloon = installment?.dueISO || effectiveEndDateISO;
+          const isPastDueDate = !isPaidSource && dueISOFullBalloon < todayISO;
+          const isDueTodayOrBefore = !isPaidSource && dueISOFullBalloon <= todayISO;
+          const defaultName = `Pokok + Bunga Akumulasi - ${contractLabel}${
+            contractLabel !== asset.name ? ` - ${asset.name}` : ''
+          }`;
+          const isMovedOut = Boolean(
+            color === 'red' && rescheduledToMonth && rescheduledToMonth !== monthKey
+          );
+          const rescheduledOutLabel =
+            isMovedOut && rescheduledToMonth
+              ? `DIPENDING KE ${formatBossMonthFullLabel(rescheduledToMonth)}`
+              : undefined;
+          const dueBadgeLabel =
+            color === 'white' && installment?.isLate
+              ? `TELAT ${installment.monthsLate} BULAN`
+              : color === 'white' && isPastDueDate
+              ? 'JATUH TEMPO'
+              : undefined;
+          const subtitle = `Otomatis Full Balloon Investment · ${investorSubtitleNote} · Pokok Rp ${formatSimpleIDR(
+            principalPart
+          )} + Akumulasi Bunga Rp ${formatSimpleIDR(interestOrFeePart)} · Periode ${formatBossMonthFullLabel(
+            monthKey
+          )} · JT ${formatDDMMMYYYY(dueISOFullBalloon)}${
+            color === 'green'
+              ? ' · Paid'
+              : rescheduledOutLabel
+              ? ` · ${rescheduledOutLabel}`
+              : installment?.isLate || isDueTodayOrBefore
+              ? ' · JATUH TEMPO'
+              : ' · Projection'
+          }`;
+
+          const name = ov?.hasCustomName && ov.name ? ov.name : defaultName;
+          const amount = ov?.hasCustomAmount ? ov.amount : baseFullBalloonAmount;
+          const instMKFullBalloon = installment?.monthKey || effectiveEndMonthKey || monthKey;
+          const sourceRealisasiFullBalloon =
+            asset.monthRealisasi?.[`${monthKey}__principal`] ??
+            asset.monthRealisasi?.[`${monthKey}__interest`] ??
+            asset.monthRealisasi?.[`${instMKFullBalloon}__principal`] ??
+            asset.monthRealisasi?.[`${instMKFullBalloon}__interest`];
+          const { projectedAmount, realisasiAmount } = computeProjectedAndRealisasi(
+            amount,
+            color,
+            isMovedOut,
+            ov?.hasCustomRealisasi
+              ? (ov.realisasiAmount ?? ov.actual_amount)
+              : sourceRealisasiFullBalloon
+          );
+
+          emittedInvestmentSourceIds.add(sourceId);
+          emittedInvestmentSourceIds.add(`inv_int_${asset.id}`);
+          emittedInterestOrFeeAssetIds.add(asset.id);
+          autoInvestmentRows.push({
+            rowKey: sourceId,
+            sourceId,
+            isAuto: true,
+            section: 'investment',
+            sourceCategory: 'investment',
+            originMonthKey: monthKey,
+            sourceMonthKey: monthKey,
+            rescheduledToMonth: isMovedOut ? rescheduledToMonth : undefined,
+            rescheduledOutLabel,
+            dueBadgeLabel,
+            dueBadgeTone: dueBadgeLabel ? 'red' : undefined,
+            dueISO: dueISOFullBalloon,
+            subtitle,
+            name,
+            amount,
+            projectedAmount,
+            realisasiAmount,
+            color,
+            investmentAssetId: asset.id,
+            investmentComponent: 'principal',
+            investmentInstallmentNumber: asset.tenorMonths,
+            investmentInstallmentMonthKey: instMKFullBalloon,
             hasCustomOverride: Boolean(
               ov &&
                 (ov.hasCustomName ||
@@ -2669,6 +2922,7 @@ export function computeBossReportViewModel(
         if (
           !isPeriodOnOrAfterCutoff &&
           asset?.paymentMethod !== 'ANUITAS' &&
+          asset?.paymentMethod !== 'FULL_BALLOON' &&
           (rs.investmentComponent === 'interest' || rs.investmentComponent === 'lateFee')
         ) {
           continue;
@@ -2783,6 +3037,19 @@ export function computeBossReportViewModel(
                   dueBadgeLabel = `JATUH TEMPO - TERLAMBAT ${mLate} BULAN`;
                   dueBadgeTone = 'red';
                 }
+              } else if (asset.paymentMethod === 'FULL_BALLOON') {
+                const totalSimpleInt = computeFullBalloonTotalInterest({
+                  principalAmount: asset.principalAmount,
+                  interestInputType: asset.interestInputType,
+                  monthlyInterestAmount: asset.monthlyInterestAmount,
+                  monthlyInterestRate: asset.monthlyInterestRate,
+                  tenorMonths: asset.tenorMonths,
+                });
+                const cLabel = asset.contractNumber?.trim() || asset.name;
+                resolvedName = `Pokok + Bunga Akumulasi - ${cLabel}${
+                  cLabel !== asset.name ? ` - ${asset.name}` : ''
+                }`;
+                resolvedAmount = Math.round((asset.principalAmount || 0) + totalSimpleInt);
               } else {
                 const schedule = buildInvestmentSchedule(asset, {
                   todayISO,
@@ -3158,8 +3425,9 @@ export function isInvestmentPrincipalBalanceRow(
   const asset = row.investmentAssetId
     ? investmentsById?.get(row.investmentAssetId)
     : undefined;
-  // ANUITAS (Pokok + Bunga) adalah angsuran bulanan per periode (1/12, 2/12, dst), bukan saldo tetap
-  if (asset?.paymentMethod === 'ANUITAS') {
+  // ANUITAS (Pokok + Bunga) adalah angsuran bulanan per periode (1/12, 2/12, dst),
+  // dan FULL_BALLOON adalah pembayaran tunggal saat jatuh tempo (Pokok + Bunga Akumulasi), bukan saldo carry-over
+  if (asset?.paymentMethod === 'ANUITAS' || asset?.paymentMethod === 'FULL_BALLOON') {
     return false;
   }
   if (
@@ -3621,7 +3889,11 @@ export function computeMultiMonthRealisasiSeries(
   opexItems: OpexItem[] = [],
   investments: InvestmentAsset[] = [],
   endMonthKey?: string,
-  options?: { todayISO?: string; cutoffPeriod?: string }
+  options?: {
+    todayISO?: string;
+    cutoffPeriod?: string;
+    projectionManualItems?: ProjectionManualItem[];
+  }
 ): MultiMonthCashflowPoint[] {
   const sharedCache = new Map<string, BossReportViewModel>();
   const sharedHistCache = new Map<string, BossReportViewModel>();
@@ -3643,6 +3915,7 @@ export function computeMultiMonthRealisasiSeries(
       {
         todayISO: options?.todayISO,
         cutoffPeriod: options?.cutoffPeriod,
+        projectionManualItems: options?.projectionManualItems,
         _cache: sharedCache,
         _histCache: sharedHistCache,
       }
@@ -3693,7 +3966,7 @@ export function getEffectiveInvestmentRemainingPrincipal(
   if (totals.remainingPrincipal <= 0) return 0;
   if (!bossReportMonths) return totals.remainingPrincipal;
 
-  if (asset.paymentMethod === 'BALLOON') {
+  if (asset.paymentMethod === 'BALLOON' || asset.paymentMethod === 'FULL_BALLOON') {
     return isInvestmentPrincipalPaidInProjection(asset.id, bossReportMonths)
       ? 0
       : totals.remainingPrincipal;

@@ -16,10 +16,12 @@ export interface InvestmentInstallmentRow {
   principalPaid: number;
   interestPaid: number; // Bunga bulan itu (otomatis Rp 0 jika isLate = true)
   regularInterest?: number; // Bunga reguler 1 bulan sebelum pemotongan status terlambat
+  isAccumulatedInterestRow?: boolean; // Khusus FULL_BALLOON: bulan berjalan sebelum jatuh tempo (bunga diakumulasi, cicilan Rp 0)
+  accumulatedInterestTotal?: number; // Total bunga simple yang diakumulasi untuk dibayar di akhir
   bonusPaid: number; // Bonus dicairkan di bulan ini (0 di bulan lain)
   isBonusMonth: boolean;
   isBonusOnlyRow?: boolean;
-  isMaturityRow?: boolean; // Khusus BALLOON jika Tanggal Akhir Pinjaman jatuh setelah cicilan #tenorMonths
+  isMaturityRow?: boolean; // Khusus BALLOON / FULL_BALLOON jika Tanggal Akhir Pinjaman jatuh setelah cicilan #tenorMonths
   monthsLate: number; // Jumlah bulan keterlambatan jika belum bayar & lewat jatuh tempo
   isLate: boolean; // true jika tanggal jatuh tempo lewat & status belum bayar -> Denda menggantikan Bunga
   isPrincipalOverdue: boolean; // true jika pokok > 0, dueISO <= todayISO, dan belum bayar
@@ -128,12 +130,59 @@ export function computeMonthlyInterestForBalance(params: {
     interestInputType,
     monthlyInterestAmount,
     monthlyInterestRate,
+    paymentMethod,
   } = params;
+  if (paymentMethod === 'FULL_BALLOON') {
+    return 0;
+  }
   if (interestInputType === 'PERCENT') {
     const rate = Math.max(0, Number(monthlyInterestRate) || 0) / 100;
     return Math.round(Math.max(0, remainingPrincipal) * rate);
   }
   return Math.max(0, Math.round(Number(monthlyInterestAmount) || 0));
+}
+
+/**
+ * Rumus anuitas (Pokok + Bunga / Angsuran Tetap) menggunakan bunga per bulan langsung:
+ * monthlyRate = monthlyInterestRate / 100 (TANPA dibagi 12)
+ * Cicilan tetap = Pokok * monthlyRate * (1 + monthlyRate)^n / ((1 + monthlyRate)^n - 1)
+ */
+export function computeAnnuityMonthlyInstallment(params: {
+  principalAmount: number;
+  monthlyInterestRate: number;
+  tenorMonths: number;
+}): number {
+  const principal = Math.max(0, Math.round(Number(params.principalAmount) || 0));
+  const tenor = Math.max(1, Math.round(Number(params.tenorMonths) || 1));
+  if (principal <= 0) return 0;
+  const monthlyRate = Math.max(0, Number(params.monthlyInterestRate) || 0) / 100;
+  if (monthlyRate <= 0) {
+    return Math.round(principal / tenor);
+  }
+  const factor = Math.pow(1 + monthlyRate, tenor);
+  const denominator = factor - 1;
+  if (!Number.isFinite(factor) || denominator <= 0) {
+    return Math.round(principal / tenor);
+  }
+  return Math.round((principal * monthlyRate * factor) / denominator);
+}
+
+export function computeFullBalloonTotalInterest(params: {
+  principalAmount: number;
+  interestInputType: InterestInputType;
+  monthlyInterestAmount: number;
+  monthlyInterestRate: number;
+  tenorMonths: number;
+}): number {
+  const principal = Math.max(0, Math.round(Number(params.principalAmount) || 0));
+  const tenor = Math.max(1, Math.round(Number(params.tenorMonths) || 1));
+  if (params.interestInputType === 'PERCENT') {
+    // Bunga per bulan langsung: monthlyRate = BungaInput / 100 (TANPA dibagi 12)
+    const monthlyRate = Math.max(0, Number(params.monthlyInterestRate) || 0) / 100;
+    const monthlyInterest = principal * monthlyRate;
+    return Math.round(monthlyInterest * tenor);
+  }
+  return Math.max(0, Math.round(Number(params.monthlyInterestAmount) || 0));
 }
 
 export function computeMonthlyLateFeeForBalance(params: {
@@ -216,13 +265,37 @@ export function formatDDMMMYYYYDash(isoDate: string): string {
 }
 
 export function getFirstInstallmentMonthKey(
-  asset: Pick<InvestmentAsset, 'startDate' | 'startMonthKey'>
+  asset: Pick<InvestmentAsset, 'startDate' | 'startMonthKey'> &
+    Partial<Pick<InvestmentAsset, 'installmentStartDate' | 'paymentMethod'>>
 ): string {
   const isoStart = normalizeToIsoDate(asset.startDate);
+  if (asset.paymentMethod !== 'FULL_BALLOON') {
+    const isoInstallmentStart = normalizeToIsoDate(asset.installmentStartDate);
+    if (isoInstallmentStart) {
+      return isoInstallmentStart.slice(0, 7);
+    }
+  }
   if (isoStart) {
     return addMonthsToInvestmentKey(isoStart.slice(0, 7), 1);
   }
   return asset.startMonthKey;
+}
+
+export function getEffectiveAssetInstallmentStartDate(
+  asset: Pick<InvestmentAsset, 'startDate' | 'startMonthKey' | 'dueDay'> &
+    Partial<Pick<InvestmentAsset, 'installmentStartDate' | 'paymentMethod'>>
+): string {
+  if (asset.paymentMethod !== 'FULL_BALLOON') {
+    const isoInstallmentStart = normalizeToIsoDate(asset.installmentStartDate);
+    if (isoInstallmentStart) {
+      return isoInstallmentStart;
+    }
+  }
+  const isoStart = normalizeToIsoDate(asset.startDate);
+  if (isoStart) {
+    return addMonthsKeepingDay(isoStart, 1);
+  }
+  return getInstallmentDueISODate(asset.startMonthKey, asset.dueDay ?? 1);
 }
 
 export function getEffectiveAssetStartDate(
@@ -396,6 +469,7 @@ export function buildInvestmentSchedule(
     | 'tenorMonths'
     | 'startMonthKey'
     | 'startDate'
+    | 'installmentStartDate'
     | 'endDate'
     | 'dueDay'
     | 'paidMonths'
@@ -417,7 +491,11 @@ export function buildInvestmentSchedule(
   const PTotal = Math.max(0, Math.round(Number(asset.principalAmount) || 0));
   const nTotal = Math.max(1, Math.round(Number(asset.tenorMonths) || 1));
   const method: InvestmentPaymentMethod =
-    asset.paymentMethod === 'BALLOON' ? 'BALLOON' : 'ANUITAS';
+    asset.paymentMethod === 'FULL_BALLOON'
+      ? 'FULL_BALLOON'
+      : asset.paymentMethod === 'BALLOON'
+      ? 'BALLOON'
+      : 'ANUITAS';
   const baseInterestType: InterestInputType =
     (baseContract ? baseContract.interestInputType : asset.interestInputType) === 'RP'
       ? 'RP'
@@ -461,9 +539,9 @@ export function buildInvestmentSchedule(
     bonusRate: asset.bonusRate,
   });
 
-  // Cicilan / bunga pertama dimulai 1 bulan setelah Tgl Kontrak.
-  // Jika ada Adendum perpanjangan periode, cicilan perpanjangan dimulai minimal 1 bulan setelah Tgl Adendum
-  // (tanpa duplikat bulan dengan cicilan sebelumnya / di bulan Adendum).
+  // Cicilan / bunga pertama dimulai di Tgl Angsuran Dimulai (atau 1 bulan setelah Tgl Kontrak jika kosong).
+  // Khusus FULL_BALLOON, Tgl Angsuran Dimulai diabaikan (hanya ada 1 pembayaran di Tgl Jatuh Tempo).
+  // Untuk ANUITAS & BALLOON: periode sebelum Tgl Angsuran Dimulai bersifat FREE (Bunga = 0, Cicilan = 0).
   const firstInstallmentMonthKey = getFirstInstallmentMonthKey(asset);
   const addendumByStart = new Map<number, (typeof sortedAddendums)[number]>();
   for (const ad of sortedAddendums) {
@@ -496,7 +574,7 @@ export function buildInvestmentSchedule(
   );
   const lastInstallmentMonthKey = installmentMonthKeys[installmentMonthKeys.length - 1] ?? '';
   const needsSeparateBalloonMaturityRow = Boolean(
-    method === 'BALLOON' &&
+    (method === 'BALLOON' || method === 'FULL_BALLOON') &&
       effectiveEndMonthKey &&
       !endMonthIsInsideTenor &&
       effectiveEndMonthKey >= lastInstallmentMonthKey
@@ -505,11 +583,217 @@ export function buildInvestmentSchedule(
   const rows: InvestmentInstallmentRow[] = [];
 
   const startDateISO = getEffectiveAssetStartDate(asset);
+  const installmentStartISO =
+    method !== 'FULL_BALLOON' ? normalizeToIsoDate(asset.installmentStartDate) : undefined;
   const effectiveScheduleDueDay =
-    asset.dueDay ?? (Number(startDateISO.slice(8, 10)) || 1);
+    asset.dueDay ??
+    ((installmentStartISO ? Number(installmentStartISO.slice(8, 10)) : 0) ||
+      Number(startDateISO.slice(8, 10)) ||
+      1);
 
-  // Backward compatibility if principalAmount == 0 but legacy monthlyInstallment > 0 and no addendums
-  if (PBase === 0 && sortedAddendums.length === 0 && (asset.monthlyInstallment || 0) > 0) {
+  if (method === 'FULL_BALLOON') {
+    const activeInterestType: InterestInputType =
+      asset.interestInputType === 'RP' ? 'RP' : 'PERCENT';
+    const activeInterestAmt = Number(asset.monthlyInterestAmount) || 0;
+    const activeInterestRate = Number(asset.monthlyInterestRate) || 0;
+    const totalSimpleInterest = computeFullBalloonTotalInterest({
+      principalAmount: PTotal,
+      interestInputType: activeInterestType,
+      monthlyInterestAmount: activeInterestAmt,
+      monthlyInterestRate: activeInterestRate,
+      tenorMonths: nTotal,
+    });
+
+    for (let k = 1; k <= nTotal; k += 1) {
+      const monthKey = installmentMonthKeys[k - 1];
+      const isLast = k === nTotal;
+      const isMaturityHere = endMonthIsInsideTenor
+        ? monthKey === effectiveEndMonthKey
+        : effectiveEndMonthKey &&
+          installmentMonthKeys[0] &&
+          effectiveEndMonthKey < installmentMonthKeys[0]
+        ? k === 1
+        : !needsSeparateBalloonMaturityRow && isLast;
+
+      const dueISO = isMaturityHere && effectiveEndDateISO
+        ? effectiveEndDateISO
+        : getInstallmentDueISODate(monthKey, effectiveScheduleDueDay);
+      const isBonusMonth = Boolean(totalBonusRp > 0 && bonusMonthKey === monthKey);
+      const bonusPaid = isBonusMonth ? totalBonusRp : 0;
+      const isBonusPaid =
+        assetStatus === 'Lunas' || isInvestmentComponentPaidInSet(paidSet, monthKey, 'bonus');
+
+      if (!isMaturityHere) {
+        rows.push({
+          installmentNumber: k,
+          monthKey,
+          dueISO,
+          remainingPrincipalBefore: PTotal,
+          principalPaid: 0,
+          interestPaid: 0,
+          regularInterest: 0,
+          isAccumulatedInterestRow: true,
+          accumulatedInterestTotal: totalSimpleInterest,
+          bonusPaid,
+          isBonusMonth,
+          monthsLate: 0,
+          isLate: false,
+          isPrincipalOverdue: false,
+          monthlyLateFee: 0,
+          lateFeeType: baseLateFeeType,
+          lateFeeRate: baseLateFeeRate,
+          lateFeeAmount: 0,
+          lateChargeTotal: 0,
+          totalInstallment: bonusPaid,
+          totalInstallmentWithLateFee: bonusPaid,
+          remainingPrincipalAfter: PTotal,
+          isPaid: assetStatus === 'Lunas' || (isBonusMonth && isBonusPaid),
+          isPrincipalPaid: false,
+          isInterestPaid: false,
+          isBonusPaid,
+        });
+        continue;
+      }
+
+      const isPrincipalPaid =
+        assetStatus === 'Lunas' || isInvestmentComponentPaidInSet(paidSet, monthKey, 'principal');
+      const isInterestPaid =
+        assetStatus === 'Lunas' ||
+        isInvestmentComponentPaidInSet(paidSet, monthKey, 'interest') ||
+        isInvestmentComponentPaidInSet(paidSet, monthKey, 'lateFee') ||
+        isPrincipalPaid;
+      const isMonthBeforeCutoff = monthKey < cutoffMonthKey || dueISO < cutoffDateISO;
+      const effectiveLateDueISO = cutoffDateISO > dueISO ? cutoffDateISO : dueISO;
+      const monthsLate =
+        !ignoreLateFees &&
+        !isMonthBeforeCutoff &&
+        assetStatus !== 'Ditunda' &&
+        !isPrincipalPaid
+          ? diffCalendarMonthsOverdue(effectiveLateDueISO, todayISO)
+          : 0;
+      const potentialMonthlyLateFee =
+        monthsLate > 0
+          ? computeMonthlyLateFeeForBalance({
+              remainingPrincipal: PTotal,
+              lateFeeInputType: baseLateFeeType,
+              lateFeePerMonthAmount: baseLateFeeAmt,
+              lateFeePerMonthRate: baseLateFeeRate,
+            })
+          : 0;
+      const isLate = monthsLate > 0 && potentialMonthlyLateFee > 0;
+      const monthlyLateFee = isLate ? potentialMonthlyLateFee : 0;
+      const lateFeeAmount = monthlyLateFee * monthsLate;
+      const interestPaid = isLate ? 0 : totalSimpleInterest;
+      const isPrincipalOverdue = Boolean(
+        PTotal > 0 && !isPrincipalPaid && assetStatus !== 'Ditunda' && dueISO <= todayISO
+      );
+      const totalInstallment = PTotal + interestPaid + bonusPaid;
+      const totalInstallmentWithLateFee = isLate
+        ? PTotal + lateFeeAmount + bonusPaid
+        : totalInstallment;
+
+      rows.push({
+        installmentNumber: k,
+        monthKey,
+        dueISO,
+        remainingPrincipalBefore: PTotal,
+        principalPaid: PTotal,
+        interestPaid,
+        regularInterest: totalSimpleInterest,
+        accumulatedInterestTotal: totalSimpleInterest,
+        bonusPaid,
+        isBonusMonth,
+        monthsLate,
+        isLate,
+        isPrincipalOverdue,
+        monthlyLateFee,
+        lateFeeType: baseLateFeeType,
+        lateFeeRate: baseLateFeeRate,
+        lateFeeAmount,
+        lateChargeTotal: lateFeeAmount,
+        totalInstallment,
+        totalInstallmentWithLateFee,
+        remainingPrincipalAfter: 0,
+        isPaid: isPrincipalPaid && isInterestPaid && (!isBonusMonth || isBonusPaid),
+        isPrincipalPaid,
+        isInterestPaid,
+        isBonusPaid,
+      });
+    }
+
+    if (needsSeparateBalloonMaturityRow && PTotal > 0) {
+      const dueISO = effectiveEndDateISO;
+      const isPrincipalPaid =
+        assetStatus === 'Lunas' ||
+        isInvestmentComponentPaidInSet(paidSet, effectiveEndMonthKey, 'principal');
+      const isInterestPaid =
+        assetStatus === 'Lunas' ||
+        isInvestmentComponentPaidInSet(paidSet, effectiveEndMonthKey, 'interest') ||
+        isInvestmentComponentPaidInSet(paidSet, effectiveEndMonthKey, 'lateFee') ||
+        isPrincipalPaid;
+      const isBonusPaid =
+        assetStatus === 'Lunas' ||
+        isInvestmentComponentPaidInSet(paidSet, effectiveEndMonthKey, 'bonus');
+      const isBonusMonth = Boolean(totalBonusRp > 0 && bonusMonthKey === effectiveEndMonthKey);
+      const bonusPaid = isBonusMonth ? totalBonusRp : 0;
+      const isMonthBeforeCutoff = effectiveEndMonthKey < cutoffMonthKey || dueISO < cutoffDateISO;
+      const effectiveLateDueISO = cutoffDateISO > dueISO ? cutoffDateISO : dueISO;
+      const monthsLate =
+        !ignoreLateFees &&
+        !isMonthBeforeCutoff &&
+        assetStatus !== 'Ditunda' &&
+        !isPrincipalPaid
+          ? diffCalendarMonthsOverdue(effectiveLateDueISO, todayISO)
+          : 0;
+      const potentialMonthlyLateFee =
+        monthsLate > 0
+          ? computeMonthlyLateFeeForBalance({
+              remainingPrincipal: PTotal,
+              lateFeeInputType: baseLateFeeType,
+              lateFeePerMonthAmount: baseLateFeeAmt,
+              lateFeePerMonthRate: baseLateFeeRate,
+            })
+          : 0;
+      const isLate = monthsLate > 0 && potentialMonthlyLateFee > 0;
+      const monthlyLateFee = isLate ? potentialMonthlyLateFee : 0;
+      const lateFeeAmount = monthlyLateFee * monthsLate;
+      const interestPaid = isLate ? 0 : totalSimpleInterest;
+      const totalInstallment = PTotal + interestPaid + bonusPaid;
+
+      rows.push({
+        installmentNumber: 0,
+        monthKey: effectiveEndMonthKey,
+        dueISO,
+        remainingPrincipalBefore: PTotal,
+        principalPaid: PTotal,
+        interestPaid,
+        regularInterest: totalSimpleInterest,
+        accumulatedInterestTotal: totalSimpleInterest,
+        bonusPaid,
+        isBonusMonth,
+        isMaturityRow: true,
+        monthsLate,
+        isLate,
+        isPrincipalOverdue: Boolean(
+          PTotal > 0 && !isPrincipalPaid && assetStatus !== 'Ditunda' && dueISO <= todayISO
+        ),
+        monthlyLateFee,
+        lateFeeType: baseLateFeeType,
+        lateFeeRate: baseLateFeeRate,
+        lateFeeAmount,
+        lateChargeTotal: lateFeeAmount,
+        totalInstallment,
+        totalInstallmentWithLateFee: isLate
+          ? PTotal + lateFeeAmount + bonusPaid
+          : totalInstallment,
+        remainingPrincipalAfter: 0,
+        isPaid: isPrincipalPaid && isInterestPaid && (!isBonusMonth || isBonusPaid),
+        isPrincipalPaid,
+        isInterestPaid,
+        isBonusPaid,
+      });
+    }
+  } else if (PBase === 0 && sortedAddendums.length === 0 && (asset.monthlyInstallment || 0) > 0) {
     const fixedAmt = Math.max(0, Math.round(asset.monthlyInstallment));
     for (let k = 1; k <= nTotal; k += 1) {
       const monthKey = installmentMonthKeys[k - 1];
@@ -606,6 +890,14 @@ export function buildInvestmentSchedule(
     let activeInterestAmt = baseInterestAmt;
     let activeInterestRate = baseInterestRate;
     let activeInterestBasisPrincipal = PBase;
+    let activeAnnuityPmt =
+      method === 'ANUITAS' && baseInterestType === 'PERCENT'
+        ? computeAnnuityMonthlyInstallment({
+            principalAmount: PBase,
+            monthlyInterestRate: baseInterestRate,
+            tenorMonths: baseTenor,
+          })
+        : 0;
     let activeLateFeeType: InterestInputType = baseLateFeeType;
     let activeLateFeeAmt = baseLateFeeAmt;
     let activeLateFeeRate = baseLateFeeRate;
@@ -629,6 +921,14 @@ export function buildInvestmentSchedule(
         const remainingMonths = Math.max(1, nTotal - k + 1);
         activeFixedPrincipal =
           remaining > 0 ? Math.round(remaining / remainingMonths) : 0;
+        activeAnnuityPmt =
+          method === 'ANUITAS' && activeInterestType === 'PERCENT'
+            ? computeAnnuityMonthlyInstallment({
+                principalAmount: remaining,
+                monthlyInterestRate: activeInterestRate,
+                tenorMonths: remainingMonths,
+              })
+            : 0;
         activeAddendumSeq = enteredAddendum.sequenceNumber;
         activeAddendumNum = enteredAddendum.addendumNumber;
       }
@@ -670,6 +970,16 @@ export function buildInvestmentSchedule(
         } else {
           // Pokok di Akhir dibayar di baris Tanggal Akhir Pinjaman (di bulan endMonthKey)
           principalPaid = 0;
+        }
+      } else if (activeInterestType === 'PERCENT') {
+        // Anuitas (Angsuran Tetap): porsi pokok = Cicilan Tetap - Bunga bulan berjalan
+        if (isLast || (k === baseTenor && sortedAddendums.length === 0)) {
+          principalPaid = remainingBefore;
+        } else {
+          principalPaid = Math.min(
+            remainingBefore,
+            Math.max(0, activeAnnuityPmt - regularInterest)
+          );
         }
       } else {
         principalPaid = Math.min(remainingBefore, activeFixedPrincipal);

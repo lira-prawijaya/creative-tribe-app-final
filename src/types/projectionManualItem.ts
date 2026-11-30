@@ -5,7 +5,7 @@ import {
   StatusWarna,
 } from './statusWarna';
 
-export type ProjectionManualSection = 'INVESTMENT' | 'PROJECT_COST';
+export type ProjectionManualSection = 'CASH_IN' | 'INVESTMENT' | 'PROJECT_COST';
 
 export interface ProjectionManualItem {
   id: string;
@@ -14,6 +14,10 @@ export interface ProjectionManualItem {
   namaItem: string;
   nominal: number;
   keterangan: string;
+  accountId?: string;
+  type?: string;
+  source?: string;
+  status?: string;
   projectId?: string;
   projectName?: string;
   vendor?: string;
@@ -30,6 +34,10 @@ export interface ProjectionManualItemInput {
   namaItem: string;
   nominal: number;
   keterangan?: string;
+  accountId?: string;
+  type?: string;
+  source?: string;
+  status?: string;
   projectId?: string;
   projectName?: string;
   vendor?: string;
@@ -40,6 +48,9 @@ export interface ProjectionManualItemInput {
 
 export function normalizeProjectionManualSection(raw: unknown): ProjectionManualSection {
   const s = String(raw ?? '').trim().toUpperCase();
+  if (s === 'CASH_IN' || s === 'CASHIN' || s === 'CASH_IN_MANUAL') {
+    return 'CASH_IN';
+  }
   if (s === 'PROJECT_COST' || s === 'PROJECTCOST') {
     return 'PROJECT_COST';
   }

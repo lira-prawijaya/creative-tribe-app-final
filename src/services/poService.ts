@@ -571,12 +571,20 @@ export function sanitizePurchaseOrderDbPayload(
   return payload;
 }
 
-function notifyListeners(orders: PurchaseOrder[]): void {
+let lastNotifiedSignature: string | null = null;
+
+function notifyListeners(orders: PurchaseOrder[]): boolean {
   const sorted = sortOrders(orders);
+  const signature = JSON.stringify(sorted);
+  if (signature === lastNotifiedSignature) {
+    return false;
+  }
+  lastNotifiedSignature = signature;
   latestOrders = sorted;
   for (const listener of listeners) {
     listener(sorted);
   }
+  return true;
 }
 
 export async function getPurchaseOrders(): Promise<PurchaseOrder[]> {
@@ -686,17 +694,41 @@ export function subscribePurchaseOrders(
   }
 
   let cancelled = false;
+  let hasDeliveredInitial = false;
+  let realtimeTimer: number | null = null;
+  let inFlight: Promise<void> | null = null;
+  let pendingRefetch = false;
 
   const fetchPurchaseOrders = async () => {
     if (cancelled) return;
-    try {
-      const list = await getPurchaseOrders();
-      if (cancelled) return;
-      notifyListeners(list);
-    } catch (err) {
-      if (err instanceof Error) onError(err);
-      if (!cancelled) onData(latestOrders);
+    if (inFlight) {
+      pendingRefetch = true;
+      return inFlight;
     }
+    inFlight = (async () => {
+      try {
+        const list = await getPurchaseOrders();
+        if (cancelled) return;
+        const changed = notifyListeners(list);
+        if (!changed && !hasDeliveredInitial) {
+          onData(latestOrders);
+        }
+        hasDeliveredInitial = true;
+      } catch (err) {
+        if (err instanceof Error) onError(err);
+        if (!cancelled) {
+          onData(latestOrders);
+          hasDeliveredInitial = true;
+        }
+      } finally {
+        inFlight = null;
+        if (pendingRefetch && !cancelled) {
+          pendingRefetch = false;
+          void fetchPurchaseOrders();
+        }
+      }
+    })();
+    return inFlight;
   };
 
   void fetchPurchaseOrders();
@@ -707,13 +739,24 @@ export function subscribePurchaseOrders(
       'postgres_changes',
       { event: '*', schema: 'public', table: TABLE_NAME },
       () => {
-        void fetchPurchaseOrders();
+        if (cancelled) return;
+        if (realtimeTimer !== null) {
+          window.clearTimeout(realtimeTimer);
+        }
+        realtimeTimer = window.setTimeout(() => {
+          realtimeTimer = null;
+          void fetchPurchaseOrders();
+        }, 250);
       }
     )
     .subscribe();
 
   return () => {
     cancelled = true;
+    if (realtimeTimer !== null) {
+      window.clearTimeout(realtimeTimer);
+      realtimeTimer = null;
+    }
     listeners.delete(onData);
     void supabase?.removeChannel(channel);
   };

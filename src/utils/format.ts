@@ -288,6 +288,33 @@ export function normalizeToIsoDate(value: unknown): string | undefined {
     return isValidIsoCalendarDate(candidate) ? candidate : undefined;
   }
 
+  // "30 November 2026" / "30 Nov 2026" (ID & EN)
+  const namedMonthMatch = /^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})$/.exec(trimmed);
+  if (namedMonthMatch) {
+    const d = namedMonthMatch[1].padStart(2, '0');
+    const monthToken = namedMonthMatch[2].toLowerCase();
+    const y = namedMonthMatch[3];
+    const monthLookup: Record<string, string> = {
+      januari: '01', jan: '01', january: '01',
+      februari: '02', feb: '02', february: '02',
+      maret: '03', mar: '03', march: '03',
+      april: '04', apr: '04',
+      mei: '05', may: '05',
+      juni: '06', jun: '06', june: '06',
+      juli: '07', jul: '07', july: '07',
+      agustus: '08', agu: '08', aug: '08', august: '08',
+      september: '09', sep: '09', sept: '09',
+      oktober: '10', okt: '10', oct: '10', october: '10',
+      november: '11', nov: '11',
+      desember: '12', des: '12', dec: '12', december: '12',
+    };
+    const m = monthLookup[monthToken];
+    if (m) {
+      const candidate = `${y}-${m}-${d}`;
+      return isValidIsoCalendarDate(candidate) ? candidate : undefined;
+    }
+  }
+
   return undefined;
 }
 

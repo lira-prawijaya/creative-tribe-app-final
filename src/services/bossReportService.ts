@@ -438,10 +438,7 @@ export function sanitizeBossReportMonth(
   const monthKey = BOSS_REPORT_SCHEMA_LIMITS.monthKeyPattern.test(input.monthKey)
     ? input.monthKey
     : getTodayISODate().slice(0, 7);
-  const rawDate = String(input.asOfDate ?? '').trim().slice(0, 10);
-  const asOfDate = BOSS_REPORT_SCHEMA_LIMITS.datePattern.test(rawDate)
-    ? rawDate
-    : getTodayISODate();
+  const asOfDate = normalizeToIsoDate(input.asOfDate) ?? getTodayISODate();
   const cutoffGlobalDate = normalizeToIsoDate(input.cutoffGlobalDate) ?? undefined;
 
   const rawManualOpening =
@@ -567,9 +564,10 @@ export function normalizeBossReportDbRow(
 
   return sanitizeBossReportMonth({
     monthKey: key,
-    asOfDate: String(
-      raw.as_of_date ?? raw.asOfDate ?? meta.as_of_date ?? getTodayISODate()
-    ),
+    asOfDate:
+      normalizeToIsoDate(
+        raw.as_of_date ?? raw.asOfDate ?? meta.as_of_date
+      ) ?? getTodayISODate(),
     ...(cutoffGlobalDate ? { cutoffGlobalDate } : {}),
     accounts: unpackedAccounts.length > 0 ? unpackedAccounts : createDefaultBankAccounts(),
     manualOpeningBalance,
@@ -625,7 +623,7 @@ function toRawBossReportDbRecord(
     periode: data.monthKey,
     period: data.monthKey,
     month_id: data.monthKey,
-    as_of_date: data.asOfDate,
+    as_of_date: normalizeToIsoDate(data.asOfDate) ?? getTodayISODate(),
     cutoff_global_date: normalizeToIsoDate(data.cutoffGlobalDate) ?? null,
     accounts: data.accounts,
     manual_opening_balance:
@@ -783,13 +781,21 @@ function ensureLocalCacheHydrated(): void {
   }
 }
 
-function notifyListeners(monthsMap: Record<string, BossReportMonthData>): void {
+let lastNotifiedSignature: string | null = null;
+
+function notifyListeners(monthsMap: Record<string, BossReportMonthData>): boolean {
+  const signature = JSON.stringify(monthsMap);
+  if (signature === lastNotifiedSignature) {
+    return false;
+  }
+  lastNotifiedSignature = signature;
   latestMonthsMap = monthsMap;
   hasHydratedLocalCache = true;
   saveBossReportMonthsLocal(monthsMap);
   for (const listener of listeners) {
     listener(monthsMap);
   }
+  return true;
 }
 
 export async function getBossReportMonths(): Promise<Record<string, BossReportMonthData>> {
@@ -900,19 +906,41 @@ export function subscribeBossReportMonths(
   }
 
   let cancelled = false;
+  let hasDeliveredInitial = Object.keys(latestMonthsMap).length > 0;
+  let realtimeTimer: number | null = null;
+  let inFlight: Promise<void> | null = null;
+  let pendingRefetch = false;
 
   const fetchBossReportMonths = async () => {
     if (cancelled) return;
-    try {
-      const map = await getBossReportMonths();
-      if (cancelled) return;
-      notifyListeners(map);
-    } catch (err) {
-      if (!cancelled) {
-        options?.onError?.(err);
-        onData(latestMonthsMap);
-      }
+    if (inFlight) {
+      pendingRefetch = true;
+      return inFlight;
     }
+    inFlight = (async () => {
+      try {
+        const map = await getBossReportMonths();
+        if (cancelled) return;
+        const changed = notifyListeners(map);
+        if (!changed && !hasDeliveredInitial) {
+          onData(latestMonthsMap);
+        }
+        hasDeliveredInitial = true;
+      } catch (err) {
+        if (!cancelled) {
+          options?.onError?.(err);
+          onData(latestMonthsMap);
+          hasDeliveredInitial = true;
+        }
+      } finally {
+        inFlight = null;
+        if (pendingRefetch && !cancelled) {
+          pendingRefetch = false;
+          void fetchBossReportMonths();
+        }
+      }
+    })();
+    return inFlight;
   };
 
   void fetchBossReportMonths();
@@ -923,13 +951,24 @@ export function subscribeBossReportMonths(
       'postgres_changes',
       { event: '*', schema: 'public', table: TABLE_NAME },
       () => {
-        void fetchBossReportMonths();
+        if (cancelled) return;
+        if (realtimeTimer !== null) {
+          window.clearTimeout(realtimeTimer);
+        }
+        realtimeTimer = window.setTimeout(() => {
+          realtimeTimer = null;
+          void fetchBossReportMonths();
+        }, 250);
       }
     )
     .subscribe();
 
   return () => {
     cancelled = true;
+    if (realtimeTimer !== null) {
+      window.clearTimeout(realtimeTimer);
+      realtimeTimer = null;
+    }
     listeners.delete(onData);
     void supabase?.removeChannel(channel);
   };
@@ -1171,9 +1210,31 @@ export async function saveBossReportMonthsBatch(
 
     const notNullCol = extractNotNullColumnFromError(error);
     if (notNullCol) {
-      payloads = payloads.map((p) =>
-        p[notNullCol] === null || p[notNullCol] === undefined ? { ...p, [notNullCol]: '' } : p
-      );
+      const colMeta = schema?.columns.get(notNullCol);
+      const colFmt = (colMeta?.format ?? '').toLowerCase();
+      const colTyp = (colMeta?.type ?? '').toLowerCase();
+      payloads = payloads.map((p, idx) => {
+        if (p[notNullCol] !== null && p[notNullCol] !== undefined) return p;
+        const s = sanitizedList[idx];
+        let fallbackVal: unknown = '';
+        if (notNullCol === 'id') {
+          fallbackVal =
+            idNeedsUuid || colFmt === 'uuid'
+              ? deterministicUuid(`boss_report:${s.monthKey}`)
+              : s.monthKey;
+        } else if (isNumericColumnSchema(colMeta)) {
+          fallbackVal = 0;
+        } else if (colFmt === 'date') {
+          fallbackVal = getTodayISODate();
+        } else if (colFmt.includes('timestamp') || colFmt === 'date-time') {
+          fallbackVal = new Date().toISOString();
+        } else if (colTyp === 'boolean') {
+          fallbackVal = false;
+        } else if (colTyp === 'array' || colFmt === 'jsonb' || colFmt === 'json') {
+          fallbackVal = [];
+        }
+        return { ...p, [notNullCol]: fallbackVal };
+      });
       ({ error } = await executeSave(payloads, conflictColumn));
       continue;
     }

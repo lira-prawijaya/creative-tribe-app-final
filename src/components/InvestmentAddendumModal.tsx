@@ -10,7 +10,9 @@ import { formatIDR, getTodayISODate, normalizeToIsoDate } from '../utils/format'
 import {
   addMonthsKeepingDay,
   addMonthsToInvestmentKey,
+  computeAnnuityMonthlyInstallment,
   computeBonusForAmount,
+  computeFullBalloonTotalInterest,
   computeMonthlyInterestForBalance,
   formatDDMMMYYYYDash,
   formatMonthYearShortID,
@@ -39,6 +41,7 @@ export const InvestmentAddendumModal: React.FC<InvestmentAddendumModalProps> = (
   const currentContractNumber = asset.contractNumber?.trim() || asset.name;
 
   const isAnuitas = asset.paymentMethod === 'ANUITAS';
+  const isFullBalloon = asset.paymentMethod === 'FULL_BALLOON';
   const initialMonthlyBunga = isAnuitas
     ? asset.monthlyInstallment > 0
       ? asset.monthlyInstallment
@@ -59,6 +62,13 @@ export const InvestmentAddendumModal: React.FC<InvestmentAddendumModalProps> = (
   );
   const [endDateManuallyEdited, setEndDateManuallyEdited] = useState(false);
 
+  // Migrasi per tahun ke per bulan: kontrak lama dengan rate > 3 (misal 10% p.a.) dibagi 12 saat load ke form
+  const rawSavedInterestRate = Number(asset.monthlyInterestRate ?? 0);
+  const migratedInitialRate =
+    rawSavedInterestRate > 3
+      ? Math.round((rawSavedInterestRate / 12) * 100) / 100
+      : rawSavedInterestRate;
+
   const [newPrincipalStr, setNewPrincipalStr] = useState(String(asset.principalAmount ?? 0));
   const [newInterestInputType, setNewInterestInputType] = useState<InterestInputType>(
     asset.interestInputType === 'PERCENT' ? 'PERCENT' : 'RP'
@@ -67,7 +77,7 @@ export const InvestmentAddendumModal: React.FC<InvestmentAddendumModalProps> = (
     String(initialMonthlyBunga)
   );
   const [newMonthlyInterestRateStr, setNewMonthlyInterestRateStr] = useState(
-    String(asset.monthlyInterestRate ?? 0)
+    String(migratedInitialRate)
   );
 
   const [newLateFeeInputType, setNewLateFeeInputType] = useState<InterestInputType>(
@@ -188,14 +198,28 @@ export const InvestmentAddendumModal: React.FC<InvestmentAddendumModalProps> = (
     bonusAmount: Number(newBonusAmountStr) || 0,
     bonusRate: Number(newBonusRateStr) || 0,
   });
-  const previewNewInterestRp = computeMonthlyInterestForBalance({
-    remainingPrincipal: newTotalPrincipal,
-    interestInputType: newInterestInputType,
-    monthlyInterestAmount: Number(newMonthlyInterestAmountStr) || 0,
-    monthlyInterestRate: Number(newMonthlyInterestRateStr) || 0,
-    paymentMethod: asset.paymentMethod,
-    initialPrincipalBasis: newTotalPrincipal,
-  });
+  const previewNewInterestRp = isFullBalloon
+    ? computeFullBalloonTotalInterest({
+        principalAmount: newTotalPrincipal,
+        interestInputType: newInterestInputType,
+        monthlyInterestAmount: Number(newMonthlyInterestAmountStr) || 0,
+        monthlyInterestRate: Number(newMonthlyInterestRateStr) || 0,
+        tenorMonths: asset.tenorMonths + additionalTenorNum,
+      })
+    : isAnuitas && newInterestInputType === 'PERCENT'
+    ? computeAnnuityMonthlyInstallment({
+        principalAmount: newTotalPrincipal,
+        monthlyInterestRate: Number(newMonthlyInterestRateStr) || 0,
+        tenorMonths: asset.tenorMonths + additionalTenorNum,
+      })
+    : computeMonthlyInterestForBalance({
+        remainingPrincipal: newTotalPrincipal,
+        interestInputType: newInterestInputType,
+        monthlyInterestAmount: Number(newMonthlyInterestAmountStr) || 0,
+        monthlyInterestRate: Number(newMonthlyInterestRateStr) || 0,
+        paymentMethod: asset.paymentMethod,
+        initialPrincipalBasis: newTotalPrincipal,
+      });
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -231,10 +255,10 @@ export const InvestmentAddendumModal: React.FC<InvestmentAddendumModalProps> = (
         additionalTenorMonths: additionalTenorNum,
         newEndDate: isoNewEndDate,
         additionalPrincipal: additionalPrincipalNum,
-        newInterestInputType: isAnuitas ? 'RP' : newInterestInputType,
+        newInterestInputType,
         newMonthlyInterestAmount: newInterestAmountRp,
-        newMonthlyInterestRate: isAnuitas ? 0 : newInterestRatePct,
-        ...(isAnuitas && newInterestAmountRp > 0
+        newMonthlyInterestRate: newInterestRatePct,
+        ...(isAnuitas && newInterestInputType === 'RP' && newInterestAmountRp > 0
           ? { newMonthlyInstallment: newInterestAmountRp }
           : {}),
         newLateFeeInputType,
@@ -430,36 +454,38 @@ export const InvestmentAddendumModal: React.FC<InvestmentAddendumModalProps> = (
           <div>
             <div className="flex items-center justify-between gap-2 mb-1">
               <label className="block text-xs font-semibold text-slate-700">
-                {isAnuitas ? 'Angsuran Baru (Rp)' : 'Bunga Per Bulan Baru (Rp)'}
+                {isAnuitas && newInterestInputType === 'RP'
+                  ? 'Angsuran Baru (Rp)'
+                  : isFullBalloon && newInterestInputType === 'RP'
+                  ? 'Total Bunga Akumulasi Baru (Rp)'
+                  : 'Bunga per Bulan Baru (% / bln)'}
               </label>
-              {!isAnuitas && (
-                <div className="inline-flex rounded-md border border-slate-300 bg-slate-100 p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setNewInterestInputType('RP')}
-                    className={`px-2.5 py-0.5 text-[11px] font-bold rounded cursor-pointer ${
-                      newInterestInputType === 'RP'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    Rp
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setNewInterestInputType('PERCENT')}
-                    className={`px-2.5 py-0.5 text-[11px] font-bold rounded cursor-pointer ${
-                      newInterestInputType === 'PERCENT'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    %
-                  </button>
-                </div>
-              )}
+              <div className="inline-flex rounded-md border border-slate-300 bg-slate-100 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setNewInterestInputType('RP')}
+                  className={`px-2.5 py-0.5 text-[11px] font-bold rounded cursor-pointer ${
+                    newInterestInputType === 'RP'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  Rp
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNewInterestInputType('PERCENT')}
+                  className={`px-2.5 py-0.5 text-[11px] font-bold rounded cursor-pointer ${
+                    newInterestInputType === 'PERCENT'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  %
+                </button>
+              </div>
             </div>
-            {isAnuitas || newInterestInputType === 'RP' ? (
+            {newInterestInputType === 'RP' ? (
               <div className="relative">
                 <span className="text-xs font-mono text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none">
                   Rp
@@ -480,20 +506,28 @@ export const InvestmentAddendumModal: React.FC<InvestmentAddendumModalProps> = (
                   step="any"
                   value={newMonthlyInterestRateStr}
                   onChange={(e) => setNewMonthlyInterestRateStr(e.target.value)}
-                  placeholder="Contoh: 2"
+                  placeholder="Contoh: 1"
                   className="w-full pl-3 pr-20 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
                 />
                 <span className="text-xs font-mono text-slate-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none">
-                  % / bulan
+                  % / bln
                 </span>
               </div>
             )}
             <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
               {isAnuitas
-                ? `Total Angsuran baru per bulan: Rp ${formatIDR(
-                    Number(newMonthlyInterestAmountStr) || 0
-                  )}/bln`
-                : `Bunga per bulan saja: Rp ${formatIDR(previewNewInterestRp)}/bln`}
+                ? newInterestInputType === 'RP'
+                  ? `Total Angsuran baru per bulan: Rp ${formatIDR(
+                      Number(newMonthlyInterestAmountStr) || 0
+                    )}/bln`
+                  : `Cicilan tetap anuitas baru: Rp ${formatIDR(previewNewInterestRp)}/bln`
+                : isFullBalloon
+                ? `Bunga per bulan: Rp ${formatIDR(
+                    Math.round(
+                      (newTotalPrincipal * (Number(newMonthlyInterestRateStr) || 0)) / 100
+                    )
+                  )}, Total Bunga: Rp ${formatIDR(previewNewInterestRp)} (bayar di akhir)`
+                : `Bunga per bulan: Rp ${formatIDR(previewNewInterestRp)}/bln`}
             </p>
           </div>
         </div>

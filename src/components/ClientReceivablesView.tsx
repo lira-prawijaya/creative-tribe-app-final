@@ -321,7 +321,7 @@ export const ClientReceivablesView: React.FC<ClientReceivablesViewProps> = ({
           </div>
         </div>
 
-        {isLoading ? (
+        {isLoading && invoices.length === 0 ? (
           <div className="p-6 space-y-3">
             {[1, 2].map((i) => (
               <div key={i} className="h-10 bg-slate-100 rounded-lg animate-pulse" />

@@ -172,12 +172,20 @@ function sortClientPOs(list: ClientPurchaseOrder[]): ClientPurchaseOrder[] {
   return [...list].sort((a, b) => (b.poDate || '').localeCompare(a.poDate || ''));
 }
 
-function notifyListeners(items: ClientPurchaseOrder[]): void {
+let lastNotifiedSignature: string | null = null;
+
+function notifyListeners(items: ClientPurchaseOrder[]): boolean {
   const sorted = sortClientPOs(items);
+  const signature = JSON.stringify(sorted);
+  if (signature === lastNotifiedSignature) {
+    return false;
+  }
+  lastNotifiedSignature = signature;
   latestClientPOs = sorted;
   for (const listener of listeners) {
     listener(sorted);
   }
+  return true;
 }
 
 export async function getClientPOs(): Promise<ClientPurchaseOrder[]> {
@@ -225,18 +233,40 @@ export function subscribeClientPOs(
   }
 
   let cancelled = false;
+  let hasDeliveredInitial = false;
+  let realtimeTimer: number | null = null;
+  let inFlight: Promise<void> | null = null;
+  let pendingRefetch = false;
 
   const fetchClientPOs = async () => {
     if (cancelled) return;
-    try {
-      const list = await getClientPOs();
-      if (cancelled) return;
-      notifyListeners(list);
-    } catch {
-      if (!cancelled) {
-        onData(latestClientPOs);
-      }
+    if (inFlight) {
+      pendingRefetch = true;
+      return inFlight;
     }
+    inFlight = (async () => {
+      try {
+        const list = await getClientPOs();
+        if (cancelled) return;
+        const changed = notifyListeners(list);
+        if (!changed && !hasDeliveredInitial) {
+          onData(latestClientPOs);
+        }
+        hasDeliveredInitial = true;
+      } catch {
+        if (!cancelled) {
+          onData(latestClientPOs);
+          hasDeliveredInitial = true;
+        }
+      } finally {
+        inFlight = null;
+        if (pendingRefetch && !cancelled) {
+          pendingRefetch = false;
+          void fetchClientPOs();
+        }
+      }
+    })();
+    return inFlight;
   };
 
   void fetchClientPOs();
@@ -247,13 +277,24 @@ export function subscribeClientPOs(
       'postgres_changes',
       { event: '*', schema: 'public', table: TABLE_NAME },
       () => {
-        void fetchClientPOs();
+        if (cancelled) return;
+        if (realtimeTimer !== null) {
+          window.clearTimeout(realtimeTimer);
+        }
+        realtimeTimer = window.setTimeout(() => {
+          realtimeTimer = null;
+          void fetchClientPOs();
+        }, 250);
       }
     )
     .subscribe();
 
   return () => {
     cancelled = true;
+    if (realtimeTimer !== null) {
+      window.clearTimeout(realtimeTimer);
+      realtimeTimer = null;
+    }
     listeners.delete(onData);
     void supabase?.removeChannel(channel);
   };

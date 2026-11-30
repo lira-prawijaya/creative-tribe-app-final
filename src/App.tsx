@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -303,6 +303,23 @@ function detectInitialReportRange(): { startMonthKey: string; endMonthKey: strin
   return { startMonthKey: todayMonth, endMonthKey: todayMonth };
 }
 
+function areAuthSessionsEqual(
+  a: AuthenticatedSessionState | null,
+  b: AuthenticatedSessionState | null
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.isSuperAdmin === b.isSuperAdmin &&
+    a.user.id === b.user.id &&
+    a.user.email === b.user.email &&
+    a.user.nama === b.user.nama &&
+    a.user.role === b.user.role &&
+    a.user.isActive === b.user.isActive &&
+    JSON.stringify(a.permissions) === JSON.stringify(b.permissions)
+  );
+}
+
 function PurchaseOrderApp() {
   const isBossMode = useMemo(() => detectBossMode(), []);
   const [bossTab, setBossTab] = useState<'projection' | 'balance'>(() =>
@@ -352,45 +369,50 @@ function PurchaseOrderApp() {
     initialReportRange.endMonthKey.slice(5, 7).padStart(2, '0')
   );
   const projectionPeriod = `${startYear}-${String(startMonth).padStart(2, '0')}`;
-  const setProjectionPeriod = (nextMonthKey: string) => {
+  const setProjectionPeriod = useCallback((nextMonthKey: string) => {
     const yr = nextMonthKey.slice(0, 4);
     const mo = String(nextMonthKey.slice(5, 7)).padStart(2, '0');
     setStartYear(yr);
     setStartMonth(mo);
     setEndYear(yr);
     setEndMonth(mo);
-  };
+  }, []);
 
   // 2. investmentPeriod (Khusus untuk menu Investment — independen dari projectionPeriod)
   const [investmentPeriod, setInvestmentPeriod] = useState<string>(() =>
     getTodayISODate().slice(0, 7)
   );
   const cutoffPeriod = investmentPeriod;
-  const handleChangeStartPeriod = (nextMonth: string, nextYear: string) => {
+  const periodStateRef = useRef({ startYear, startMonth, endYear, endMonth });
+  periodStateRef.current = { startYear, startMonth, endYear, endMonth };
+
+  const handleChangeStartPeriod = useCallback((nextMonth: string, nextYear: string) => {
     const cleanMonth = String(nextMonth).padStart(2, '0');
     const cleanYear = String(nextYear);
-    const nextStartKey = `${cleanYear}-${cleanMonth}`;
-    const currentEndKey = `${endYear}-${String(endMonth).padStart(2, '0')}`;
     setStartMonth(cleanMonth);
     setStartYear(cleanYear);
+    const { endYear: curEndYear, endMonth: curEndMonth } = periodStateRef.current;
+    const nextStartKey = `${cleanYear}-${cleanMonth}`;
+    const currentEndKey = `${curEndYear}-${String(curEndMonth).padStart(2, '0')}`;
     if (nextStartKey > currentEndKey) {
-      setEndMonth(cleanMonth);
       setEndYear(cleanYear);
+      setEndMonth(cleanMonth);
     }
-  };
-  const handleChangeEndPeriod = (nextMonth: string, nextYear: string) => {
+  }, []);
+  const handleChangeEndPeriod = useCallback((nextMonth: string, nextYear: string) => {
     const cleanMonth = String(nextMonth).padStart(2, '0');
     const cleanYear = String(nextYear);
-    const nextEndKey = `${cleanYear}-${cleanMonth}`;
-    const currentStartKey = `${startYear}-${String(startMonth).padStart(2, '0')}`;
     setEndMonth(cleanMonth);
     setEndYear(cleanYear);
+    const { startYear: curStartYear, startMonth: curStartMonth } = periodStateRef.current;
+    const nextEndKey = `${cleanYear}-${cleanMonth}`;
+    const currentStartKey = `${curStartYear}-${String(curStartMonth).padStart(2, '0')}`;
     if (nextEndKey < currentStartKey) {
-      setStartMonth(cleanMonth);
       setStartYear(cleanYear);
+      setStartMonth(cleanMonth);
     }
-  };
-  const handleChangePeriodRange = (nextStartMk: string, nextEndMk: string) => {
+  }, []);
+  const handleChangePeriodRange = useCallback((nextStartMk: string, nextEndMk: string) => {
     const [sy = '2026', sm = '01'] = nextStartMk.split('-');
     const [ey = '2026', em = '01'] = nextEndMk.split('-');
     const cleanStartMonth = sm.padStart(2, '0');
@@ -406,7 +428,7 @@ function PurchaseOrderApp() {
       setEndYear(ey);
       setEndMonth(cleanEndMonth);
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (!partialFetchToast) return;
@@ -424,8 +446,11 @@ function PurchaseOrderApp() {
     return () => window.clearTimeout(timer);
   }, [actionToast]);
 
+  const lastRangeLoadRef = useRef<{ key: string; at: number } | null>(null);
+  const inFlightRangeLoadRef = useRef<Map<string, Promise<void>>>(new Map());
+
   const handleLoadRangeData = useCallback(
-    async (rawStartMk: string, rawEndMk: string) => {
+    async (rawStartMk: string, rawEndMk: string, options?: { force?: boolean }) => {
       if (!isSupabaseConfigured) return;
       const startMatch = /^(\d{4})-(\d{1,2})/.exec(rawStartMk);
       const endMatch = /^(\d{4})-(\d{1,2})/.exec(rawEndMk);
@@ -439,56 +464,55 @@ function PurchaseOrderApp() {
       const spanMonths = (ey - sy) * 12 + (em - sm) + 1;
       if (spanMonths > 12) return;
 
-      let anyFailed = false;
-
-      try {
-        await refreshOpexRangeFromSupabase(safeStart, safeEnd);
-      } catch (err) {
-        console.warn('[RangeFetch][Opex] Gagal memuat Opex:', err);
-        anyFailed = true;
+      const rangeKey = `${safeStart}..${safeEnd}`;
+      const existingInFlight = inFlightRangeLoadRef.current.get(rangeKey);
+      if (existingInFlight) {
+        return existingInFlight;
+      }
+      if (
+        !options?.force &&
+        lastRangeLoadRef.current?.key === rangeKey &&
+        Date.now() - lastRangeLoadRef.current.at < 3000
+      ) {
+        return;
       }
 
-      try {
-        await refreshInvestmentsRangeFromSupabase(safeStart, safeEnd);
-      } catch (err) {
-        console.warn('[RangeFetch][Investment] Gagal memuat Investment:', err);
-        anyFailed = true;
-      }
+      const task = (async () => {
+        const results = await Promise.allSettled([
+          refreshOpexRangeFromSupabase(safeStart, safeEnd),
+          refreshInvestmentsRangeFromSupabase(safeStart, safeEnd),
+          refreshPurchaseOrdersRangeFromSupabase(safeStart, safeEnd),
+          refreshClientInvoicesRangeFromSupabase(safeStart, safeEnd),
+          refreshBossReportMonthsRangeFromSupabase(safeStart, safeEnd),
+          refreshProjectionManualItemsRangeFromSupabase(safeStart, safeEnd),
+        ]);
 
-      try {
-        await refreshPurchaseOrdersRangeFromSupabase(safeStart, safeEnd);
-      } catch (err) {
-        console.warn('[RangeFetch][ProjectCost] Gagal memuat Project Cost:', err);
-        anyFailed = true;
-      }
+        const labels = [
+          'Opex',
+          'Investment',
+          'ProjectCost',
+          'CashIn',
+          'BossReport',
+          'ProjectionManual',
+        ];
+        let anyFailed = false;
+        results.forEach((res, idx) => {
+          if (res.status === 'rejected') {
+            console.warn(`[RangeFetch][${labels[idx]}] Gagal memuat:`, res.reason);
+            anyFailed = true;
+          }
+        });
 
-      try {
-        await refreshClientInvoicesRangeFromSupabase(safeStart, safeEnd);
-      } catch (err) {
-        console.warn('[RangeFetch][CashIn] Gagal memuat Cash In:', err);
-        anyFailed = true;
-      }
+        lastRangeLoadRef.current = { key: rangeKey, at: Date.now() };
+        if (anyFailed) {
+          setPartialFetchToast('Sebagian data gagal dimuat, coba refresh');
+        }
+      })().finally(() => {
+        inFlightRangeLoadRef.current.delete(rangeKey);
+      });
 
-      try {
-        await refreshBossReportMonthsRangeFromSupabase(safeStart, safeEnd);
-      } catch (err) {
-        console.warn('[RangeFetch][BossReport] Gagal memuat ringkasan bulan:', err);
-        anyFailed = true;
-      }
-
-      try {
-        await refreshProjectionManualItemsRangeFromSupabase(safeStart, safeEnd);
-      } catch (err) {
-        console.warn(
-          '[RangeFetch][ProjectionManual] Gagal memuat item manual Projection:',
-          err
-        );
-        anyFailed = true;
-      }
-
-      if (anyFailed) {
-        setPartialFetchToast('Sebagian data gagal dimuat, coba refresh');
-      }
+      inFlightRangeLoadRef.current.set(rangeKey, task);
+      return task;
     },
     []
   );
@@ -500,6 +524,10 @@ function PurchaseOrderApp() {
   const [updatingStatus, setUpdatingStatus] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
+  const applyAuthSession = useCallback((next: AuthenticatedSessionState | null) => {
+    setAuthSession((prev) => (areAuthSessionsEqual(prev, next) ? prev : next));
+  }, []);
+
   // Restore Supabase Auth session from localStorage & listen for auth events
   useEffect(() => {
     let active = true;
@@ -508,11 +536,11 @@ function PurchaseOrderApp() {
       try {
         const restored = await restoreSavedSession();
         if (active) {
-          setAuthSession(restored);
+          applyAuthSession(restored);
         }
       } catch {
         if (active) {
-          setAuthSession(null);
+          applyAuthSession(null);
         }
       } finally {
         if (active) {
@@ -541,7 +569,7 @@ function PurchaseOrderApp() {
       }
 
       if (event === 'SIGNED_OUT') {
-        setAuthSession(null);
+        applyAuthSession(null);
         setIsPasswordRecovery(false);
         return;
       }
@@ -552,11 +580,11 @@ function PurchaseOrderApp() {
       ) {
         void loadAuthenticatedProfile(session.user)
           .then((profile) => {
-            if (active) setAuthSession(profile);
+            if (active) applyAuthSession(profile);
           })
           .catch(() => {
             void signOutCurrentUser();
-            if (active) setAuthSession(null);
+            if (active) applyAuthSession(null);
           });
       }
     });
@@ -565,7 +593,7 @@ function PurchaseOrderApp() {
       active = false;
       subscription.unsubscribe();
     };
-  }, []);
+  }, [applyAuthSession]);
 
   const isSuperAdmin = Boolean(
     authSession && authSession.isSuperAdmin && isSuperAdminEmail(authSession.user.email)
@@ -694,9 +722,9 @@ function PurchaseOrderApp() {
     const { data } = await client.auth.getUser();
     if (data.user) {
       const updated = await loadAuthenticatedProfile(data.user);
-      setAuthSession(updated);
+      applyAuthSession(updated);
     }
-  }, []);
+  }, [applyAuthSession]);
 
   // Presence Heartbeat (langsung saat buka app + setiap 30 detik) & Tab Close Offline Beacon
   useEffect(() => {
@@ -762,9 +790,20 @@ function PurchaseOrderApp() {
     setMobileSidebarOpen(false);
   }, [authSession, currentActor]);
 
+  const canEditMenuRef = useRef(canEditMenu);
+  canEditMenuRef.current = canEditMenu;
+
+  const hasLoadedOrdersRef = useRef(false);
+  const hasLoadedClientInvoicesRef = useRef(false);
+  const hasLoadedInvestmentsRef = useRef(false);
+
   // Subscribe to all operational collections ONLY after user is authenticated
   useEffect(() => {
-    if (!authSession) {
+    const userId = authSession?.user.id;
+    if (!userId) {
+      hasLoadedOrdersRef.current = false;
+      hasLoadedClientInvoicesRef.current = false;
+      hasLoadedInvestmentsRef.current = false;
       setOrders([]);
       setClientInvoices([]);
       setBossReportMonths({});
@@ -779,30 +818,41 @@ function PurchaseOrderApp() {
       return;
     }
 
+    const checkCanEdit = canEditMenuRef.current;
+
+    if (!hasLoadedOrdersRef.current) {
+      setLoadingOrders(true);
+    }
     const unsubscribePOs = subscribePurchaseOrders(
       (list) => {
+        hasLoadedOrdersRef.current = true;
         setOrders(list);
         setLoadingOrders(false);
       },
       () => {
+        hasLoadedOrdersRef.current = true;
         setLoadingOrders(false);
       },
-      { readOnly: isBossMode || !canEditMenu('project_vendor') }
+      { readOnly: isBossMode || !checkCanEdit('project_vendor') }
     );
 
-    setLoadingClientInvoices(true);
+    if (!hasLoadedClientInvoicesRef.current) {
+      setLoadingClientInvoices(true);
+    }
     const unsubscribeClientInvoices = subscribeClientInvoices(
       (list) => {
+        hasLoadedClientInvoicesRef.current = true;
         setClientInvoices(list);
         setLoadingClientInvoices(false);
       },
       (err) => {
+        hasLoadedClientInvoicesRef.current = true;
         setLoadingClientInvoices(false);
         if (err && isSupabaseConfigured) {
           setPartialFetchToast('Sebagian data gagal dimuat, coba refresh');
         }
       },
-      { readOnly: isBossMode || !canEditMenu('invoice') }
+      { readOnly: isBossMode || !checkCanEdit('invoice') }
     );
 
     const unsubscribeBossReport = subscribeBossReportMonths(
@@ -810,7 +860,7 @@ function PurchaseOrderApp() {
         setBossReportMonths(monthsMap);
       },
       {
-        readOnly: isBossMode || !canEditMenu('dashboard'),
+        readOnly: isBossMode || !checkCanEdit('dashboard'),
         onError: () => {
           if (isSupabaseConfigured) {
             setPartialFetchToast('Sebagian data gagal dimuat, coba refresh');
@@ -823,18 +873,22 @@ function PurchaseOrderApp() {
       (list) => {
         setOpexItems(list);
       },
-      { readOnly: isBossMode || !canEditMenu('opex') }
+      { readOnly: isBossMode || !checkCanEdit('opex') }
     );
 
-    setLoadingInvestments(true);
+    if (!hasLoadedInvestmentsRef.current) {
+      setLoadingInvestments(true);
+    }
     const unsubscribeInvestments = subscribeInvestments(
       (list) => {
+        hasLoadedInvestmentsRef.current = true;
         setInvestments(list);
         setLoadingInvestments(false);
       },
       {
-        readOnly: isBossMode || !canEditMenu('investment'),
+        readOnly: isBossMode || !checkCanEdit('investment'),
         onError: () => {
+          hasLoadedInvestmentsRef.current = true;
           setLoadingInvestments(false);
         },
       }
@@ -844,7 +898,7 @@ function PurchaseOrderApp() {
       (list) => {
         setClientPOs(list);
       },
-      { readOnly: isBossMode || !canEditMenu('project_client') }
+      { readOnly: isBossMode || !checkCanEdit('project_client') }
     );
 
     const unsubscribeProjectionManual = subscribeProjectionManualItems((list) => {
@@ -870,7 +924,28 @@ function PurchaseOrderApp() {
       unsubscribeLogs();
       unsubscribeDbErrors();
     };
-  }, [authSession?.user.id, isBossMode, canEditMenu]);
+  }, [authSession?.user.id, isBossMode]);
+
+  const activeOrders = useMemo(() => orders.filter((po) => !po.isDeleted), [orders]);
+  const activeInvoices = useMemo(
+    () => clientInvoices.filter((inv) => !inv.isDeleted),
+    [clientInvoices]
+  );
+  const opexBankAccounts = useMemo(() => {
+    const todayMk = getTodayISODate().slice(0, 7);
+    const monthEntry =
+      bossReportMonths[todayMk] ??
+      Object.values(bossReportMonths)[0] ??
+      createDefaultBossReportMonth(todayMk);
+    return monthEntry.accounts;
+  }, [bossReportMonths]);
+
+  const handleLogProjectionStatusRevision = useCallback(
+    (entry: Parameters<typeof logAuditActivity>[1]) => {
+      void logAuditActivity(currentActor, entry);
+    },
+    [currentActor]
+  );
 
   const currentMenu: SidebarMenuKey = (() => {
     if (view.type === 'projection') return 'projection';
@@ -2309,6 +2384,15 @@ function PurchaseOrderApp() {
   };
 
   // Projection Manual Item Handlers (Sekali Pakai — Terpisah dari Master Investment / Project / PO)
+  const formatProjectionManualSectionLabel = (
+    section: ProjectionManualItem['section']
+  ): string =>
+    section === 'CASH_IN'
+      ? 'Cash In'
+      : section === 'INVESTMENT'
+      ? 'B. Investment'
+      : 'C. Project Cost';
+
   const handleCreateProjectionManualItem = async (
     input: ProjectionManualItemInput
   ): Promise<ProjectionManualItem> => {
@@ -2316,8 +2400,7 @@ function PurchaseOrderApp() {
       ...input,
       createdBy: input.createdBy || currentActor.name || currentActor.email,
     });
-    const sectionLabel =
-      created.section === 'INVESTMENT' ? 'B. Investment' : 'C. Project Cost';
+    const sectionLabel = formatProjectionManualSectionLabel(created.section);
     void logAuditActivity(currentActor, {
       action: 'CREATE_PROJECTION_MANUAL_ITEM',
       entityType: 'REPORT',
@@ -2336,8 +2419,7 @@ function PurchaseOrderApp() {
     input: ProjectionManualItemInput
   ): Promise<ProjectionManualItem> => {
     const updated = await updateProjectionManualItem(id, input);
-    const sectionLabel =
-      updated.section === 'INVESTMENT' ? 'B. Investment' : 'C. Project Cost';
+    const sectionLabel = formatProjectionManualSectionLabel(updated.section);
     void logAuditActivity(currentActor, {
       action: 'EDIT_PROJECTION_MANUAL_ITEM',
       entityType: 'REPORT',
@@ -2355,9 +2437,7 @@ function PurchaseOrderApp() {
     const existing = projectionManualItems.find((x) => x.id === id);
     await deleteProjectionManualItem(id);
     const sectionLabel = existing
-      ? existing.section === 'INVESTMENT'
-        ? 'B. Investment'
-        : 'C. Project Cost'
+      ? formatProjectionManualSectionLabel(existing.section)
       : 'Projection';
     void logAuditActivity(currentActor, {
       action: 'DELETE_PROJECTION_MANUAL_ITEM',
@@ -2587,7 +2667,8 @@ function PurchaseOrderApp() {
           setPartialFetchToast(null);
           void handleLoadRangeData(
             `${startYear}-${String(startMonth).padStart(2, '0')}`,
-            `${endYear}-${String(endMonth).padStart(2, '0')}`
+            `${endYear}-${String(endMonth).padStart(2, '0')}`,
+            { force: true }
           );
         }}
         className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 font-semibold shrink-0 cursor-pointer"
@@ -2659,7 +2740,7 @@ function PurchaseOrderApp() {
       <LoginView
         isRecoveryMode={isPasswordRecovery}
         onLoginSuccess={(session) => {
-          setAuthSession(session);
+          applyAuthSession(session);
           setIsPasswordRecovery(false);
           void logAuditActivity(
             {
@@ -2817,6 +2898,7 @@ function PurchaseOrderApp() {
               clientInvoices={clientInvoices}
               opexItems={opexItems}
               investments={investments}
+              projectionManualItems={projectionManualItems}
               bossReportMonths={bossReportMonths}
               auditLogs={auditLogs}
               currentActor={currentActor}
@@ -2972,8 +3054,6 @@ function PurchaseOrderApp() {
     );
   }
 
-  const activeOrders = orders.filter((po) => !po.isDeleted);
-  const activeInvoices = clientInvoices.filter((inv) => !inv.isDeleted);
   const unbilledVendorCount = activeOrders.filter(
     (po) => po.status === 'Draft' || po.status === 'Sent'
   ).length;
@@ -3655,9 +3735,7 @@ function PurchaseOrderApp() {
               onSaveBossReportMonth={handleSaveBossReportMonth}
               onSaveBossReportMonthsBatch={handleSaveBossReportMonthsBatch}
               onSyncProjectionSource={handleSyncProjectionSource}
-              onLogProjectionStatusRevision={(entry) =>
-                void logAuditActivity(currentActor, entry)
-              }
+              onLogProjectionStatusRevision={handleLogProjectionStatusRevision}
               onPreviewPO={(po) => handleOpenPreview(po, { type: 'projection' }, false)}
               onPreviewClientInvoice={(inv) =>
                 setView({
@@ -3704,6 +3782,7 @@ function PurchaseOrderApp() {
               clientInvoices={clientInvoices}
               opexItems={opexItems}
               investments={investments}
+              projectionManualItems={projectionManualItems}
               bossReportMonths={bossReportMonths}
               auditLogs={auditLogs}
               currentActor={currentActor}
@@ -3723,9 +3802,7 @@ function PurchaseOrderApp() {
               onSaveBossReportMonth={handleSaveBossReportMonth}
               onSaveBossReportMonthsBatch={handleSaveBossReportMonthsBatch}
               onSyncProjectionSource={handleSyncProjectionSource}
-              onLogProjectionStatusRevision={(entry) =>
-                void logAuditActivity(currentActor, entry)
-              }
+              onLogProjectionStatusRevision={handleLogProjectionStatusRevision}
               onNavigateOpex={() => {
                 if (canViewMenu('opex')) setView({ type: 'opex' });
               }}
@@ -3746,6 +3823,7 @@ function PurchaseOrderApp() {
               clientInvoices={clientInvoices}
               opexItems={opexItems}
               investments={investments}
+              projectionManualItems={projectionManualItems}
               bossReportMonths={bossReportMonths}
               selectedMonthKey={projectionPeriod}
               cutoffPeriod={cutoffPeriod}
@@ -3765,13 +3843,7 @@ function PurchaseOrderApp() {
             <OpexView
               opexItems={opexItems}
               bossReportMonths={bossReportMonths}
-              bankAccounts={
-                (
-                  bossReportMonths[getTodayISODate().slice(0, 7)] ??
-                  Object.values(bossReportMonths)[0] ??
-                  createDefaultBossReportMonth(getTodayISODate().slice(0, 7))
-                ).accounts
-              }
+              bankAccounts={opexBankAccounts}
               isLoading={false}
               canEdit={canEditMenu('opex')}
               onCreateOpex={handleCreateOpex}

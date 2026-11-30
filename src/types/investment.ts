@@ -6,7 +6,7 @@ export type InvestmentCategory =
 
 export type InvestmentStatus = 'Aktif' | 'Lunas' | 'Ditunda';
 
-export type InvestmentPaymentMethod = 'ANUITAS' | 'BALLOON';
+export type InvestmentPaymentMethod = 'ANUITAS' | 'BALLOON' | 'FULL_BALLOON';
 
 export type InterestInputType = 'RP' | 'PERCENT';
 
@@ -42,6 +42,14 @@ export const INVESTMENT_PAYMENT_METHODS: Array<{
     description:
       'Setiap bulan hanya bayar Bunga. Di akhir periode, bayar Pokok + Bunga. Bunga tetap jalan selama Pokok belum lunas.',
   },
+  {
+    value: 'FULL_BALLOON',
+    label: 'Bunga + Pokok di Akhir (Full Balloon)',
+    shortLabel: 'Bunga + Pokok di Akhir',
+    badgeClass: 'bg-purple-50 text-purple-800 border-purple-200',
+    description:
+      'Selama tenor cicilan bulanan Rp 0. Bunga simple diakumulasi dan dibayar 1x bersama Pokok saat Jatuh Tempo.',
+  },
 ];
 
 export interface InvestmentOriginalContract {
@@ -62,6 +70,7 @@ export interface InvestmentOriginalContract {
   tenorMonths: number;
   startMonthKey: string;
   startDate: string;
+  installmentStartDate?: string;
   endDate: string;
   dueDay?: number;
   notes?: string;
@@ -103,11 +112,11 @@ export interface InvestmentAsset {
   institution: string;
   category: InvestmentCategory;
   principalAmount: number; // Nilai Pinjaman / Pokok
-  paymentMethod: InvestmentPaymentMethod; // ANUITAS (Pokok + Bunga) | BALLOON (Pokok di Akhir)
+  paymentMethod: InvestmentPaymentMethod; // ANUITAS | BALLOON | FULL_BALLOON
   fixedPrincipalPerMonth: number; // Porsi pokok tetap per bulan (Rp) untuk Metode Pokok + Bunga
   interestInputType: InterestInputType; // 'RP' | 'PERCENT'
-  monthlyInterestAmount: number; // Nominal bunga (Rp / bln) jika pilih 'RP'
-  monthlyInterestRate: number; // Persentase bunga (% / bln) jika pilih 'PERCENT'
+  monthlyInterestAmount: number; // Nominal bunga (Rp / bln) jika pilih 'RP' (atau total bunga untuk FULL_BALLOON RP)
+  monthlyInterestRate: number; // Persentase bunga per bulan (% / bln) untuk semua skema (ANUITAS, BALLOON, FULL_BALLOON)
   lateFeeInputType?: InterestInputType; // 'RP' (Rp/bln) | 'PERCENT' (%/bln dari Sisa Pokok)
   lateFeePerMonthAmount?: number; // Nominal denda per bulan (Rp)
   lateFeePerMonthRate?: number; // Persentase denda per bulan (%) dari Sisa Pokok
@@ -119,6 +128,7 @@ export interface InvestmentAsset {
   tenorMonths: number; // Periode / Tenor dalam bulan (1..360)
   startMonthKey: string; // Mulai Cicilan Bulan YYYY-MM
   startDate?: string; // Tgl Kontrak / Tanggal Awal Pinjaman YYYY-MM-DD
+  installmentStartDate?: string; // Tgl Angsuran Dimulai YYYY-MM-DD (periode sebelumnya = Free Period)
   endDate?: string; // Tgl Jatuh Tempo / Tanggal Akhir Pinjaman YYYY-MM-DD
   cutoffDate?: string; // Tanggal Cutoff Denda YYYY-MM-DD (default: 2026-02-01)
   legacyLateFeeBeforeCutoff?: number; // Sisa Denda Lama sebelum Cutoff (Rp)
@@ -164,6 +174,7 @@ export interface InvestmentInput {
   tenorMonths: number;
   startMonthKey: string;
   startDate?: string;
+  installmentStartDate?: string;
   endDate?: string;
   cutoffDate?: string;
   legacyLateFeeBeforeCutoff?: number;

@@ -9,7 +9,12 @@ import {
 } from 'lucide-react';
 import { BankAccountRow } from '../types/bossReport';
 import { AccountProjectionRow } from '../utils/bossReportCalc';
-import { formatDocumentDate, formatIDR } from '../utils/format';
+import {
+  formatDocumentDate,
+  formatIDR,
+  getTodayISODate,
+  normalizeToIsoDate,
+} from '../utils/format';
 import { RupiahInput } from './RupiahInput';
 
 function formatSignedCurrency(amount: number): string {
@@ -21,7 +26,7 @@ interface InlineSaldoAwalCellProps {
   value: number;
   disabled: boolean;
   accountName: string;
-  onCommit: (nextValue: number) => void;
+  onCommit: (nextValue: number) => Promise<boolean | void> | boolean | void;
 }
 
 const InlineSaldoAwalCell: React.FC<InlineSaldoAwalCellProps> = ({
@@ -31,14 +36,16 @@ const InlineSaldoAwalCell: React.FC<InlineSaldoAwalCellProps> = ({
   onCommit,
 }) => {
   const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [draft, setDraft] = useState(String(value));
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const committingRef = useRef(false);
 
   useEffect(() => {
-    if (!editing) {
+    if (!editing && !saving) {
       setDraft(String(value));
     }
-  }, [value, editing]);
+  }, [value, editing, saving]);
 
   useEffect(() => {
     if (editing) {
@@ -56,39 +63,62 @@ const InlineSaldoAwalCell: React.FC<InlineSaldoAwalCellProps> = ({
   }
 
   if (editing) {
-    const commit = () => {
+    const commit = async () => {
+      if (committingRef.current || saving) return;
       const trimmed = draft.trim();
       const parsed = trimmed === '' || trimmed === '-' ? 0 : Number(trimmed);
       const safe = Number.isFinite(parsed) ? Math.round(parsed) : value;
-      setEditing(false);
-      if (safe !== value) {
-        onCommit(safe);
+      if (safe === value) {
+        setEditing(false);
+        return;
+      }
+      committingRef.current = true;
+      setSaving(true);
+      try {
+        const res = await onCommit(safe);
+        if (res !== false) {
+          setEditing(false);
+        }
+      } catch {
+        // Parent / card error state handles feedback; keep draft visible
+      } finally {
+        committingRef.current = false;
+        setSaving(false);
       }
     };
 
     return (
-      <div className="relative inline-flex items-center justify-end">
+      <div className="relative inline-flex items-center justify-end gap-1.5">
         <span className="text-xs font-mono text-slate-500 absolute left-2.5 pointer-events-none">
           Rp
         </span>
         <RupiahInput
           ref={inputRef}
           allowNegative
+          disabled={saving}
           aria-label={`Saldo Awal ${accountName}`}
           value={draft}
           onValueChange={setDraft}
-          onBlur={commit}
+          onBlur={() => void commit()}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
-              commit();
+              void commit();
             } else if (e.key === 'Escape') {
+              if (saving) return;
+              committingRef.current = true;
               setDraft(String(value));
               setEditing(false);
+              window.setTimeout(() => {
+                committingRef.current = false;
+              }, 0);
             }
           }}
-          className="w-40 sm:w-44 pl-8 pr-2.5 py-1 text-right text-xs sm:text-sm font-mono font-semibold tabular-nums bg-white border border-slate-900 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/20"
+          className="w-40 sm:w-44 pl-8 pr-2.5 py-1 text-right text-xs sm:text-sm font-mono font-semibold tabular-nums bg-white border border-slate-900 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/20 disabled:bg-slate-100"
         />
+        {saving && (
+          <span className="text-[11px] font-medium text-slate-500">Menyimpan...</span>
+        )}
       </div>
     );
   }
@@ -115,13 +145,17 @@ interface AccountBalanceTableCardProps {
   totalOpeningBalance: number;
   totalEndingBalance: number;
   isBossMode?: boolean;
-  onUpdateAsOfDate: (nextDate: string) => void;
+  onUpdateAsOfDate: (nextDate: string) => Promise<boolean | void> | boolean | void;
   onUpdateAccount: (
     accId: string,
     patch: Partial<Pick<BankAccountRow, 'name' | 'balance'>>
-  ) => void;
-  onAddAccount: (name: string, balance: number) => void;
-  onDeleteAccount: (accId: string) => void;
+  ) => Promise<boolean | void> | boolean | void;
+  onAddAccount: (
+    name: string,
+    balance: number
+  ) => Promise<boolean | void> | boolean | void;
+  onDeleteAccount: (accId: string) => Promise<boolean | void> | boolean | void;
+  onSeedDefaultAccounts?: () => Promise<boolean | void> | boolean | void;
   onBackToProjection?: () => void;
   onGoToBalance?: () => void;
 }
@@ -136,17 +170,29 @@ export const AccountBalanceTableCard: React.FC<AccountBalanceTableCardProps> = (
   onUpdateAccount,
   onAddAccount,
   onDeleteAccount,
+  onSeedDefaultAccounts,
   onBackToProjection,
   onGoToBalance,
 }) => {
+  const normalizedAsOfDate = normalizeToIsoDate(asOfDate) ?? getTodayISODate();
+
   const [editingDate, setEditingDate] = useState(false);
+  const [savingDate, setSavingDate] = useState(false);
+
   const [editingNameId, setEditingNameId] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState('');
+  const [savingNameId, setSavingNameId] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const nameCommittingRef = useRef(false);
 
   const [addingAccount, setAddingAccount] = useState(false);
   const [newAccName, setNewAccName] = useState('');
   const [newAccBalance, setNewAccBalance] = useState('0');
+  const [savingAdd, setSavingAdd] = useState(false);
+  const [seedingDefaults, setSeedingDefaults] = useState(false);
+
+  const [deletingAccId, setDeletingAccId] = useState<string | null>(null);
+  const [cardError, setCardError] = useState<string | null>(null);
 
   useEffect(() => {
     if (editingNameId) {
@@ -156,29 +202,140 @@ export const AccountBalanceTableCard: React.FC<AccountBalanceTableCardProps> = (
   }, [editingNameId]);
 
   const startEditingName = (acc: AccountProjectionRow) => {
-    if (isBossMode) return;
+    if (isBossMode || savingNameId || deletingAccId) return;
+    setCardError(null);
+    nameCommittingRef.current = false;
     setEditingNameId(acc.id);
     setNameDraft(acc.name);
   };
 
-  const commitNameEdit = (acc: AccountProjectionRow) => {
+  const commitNameEdit = async (acc: AccountProjectionRow) => {
+    if (nameCommittingRef.current || savingNameId) return;
     const clean = nameDraft.trim();
-    setEditingNameId(null);
-    if (clean && clean !== acc.name) {
-      onUpdateAccount(acc.id, { name: clean });
+    if (!clean || clean === acc.name) {
+      setEditingNameId(null);
+      return;
+    }
+    nameCommittingRef.current = true;
+    setSavingNameId(acc.id);
+    setCardError(null);
+    try {
+      const res = await onUpdateAccount(acc.id, { name: clean });
+      if (res === false) {
+        setCardError('Gagal menyimpan perubahan nama rekening.');
+        return;
+      }
+      setEditingNameId(null);
+    } catch (err) {
+      setCardError(
+        err instanceof Error ? err.message : 'Gagal menyimpan perubahan nama rekening.'
+      );
+    } finally {
+      nameCommittingRef.current = false;
+      setSavingNameId(null);
     }
   };
 
-  const handleAddSubmit = (e: React.FormEvent) => {
+  const handleDateChange = async (rawDate: string) => {
+    const cleanDate = normalizeToIsoDate(rawDate);
+    if (!cleanDate || savingDate) return;
+    setSavingDate(true);
+    setCardError(null);
+    try {
+      const res = await onUpdateAsOfDate(cleanDate);
+      if (res === false) {
+        setCardError('Gagal menyimpan tanggal saldo rekening.');
+        return;
+      }
+      setEditingDate(false);
+    } catch (err) {
+      setCardError(
+        err instanceof Error ? err.message : 'Gagal menyimpan tanggal saldo rekening.'
+      );
+    } finally {
+      setSavingDate(false);
+    }
+  };
+
+  const handleBalanceCommit = async (accId: string, nextBal: number): Promise<boolean> => {
+    setCardError(null);
+    try {
+      const res = await onUpdateAccount(accId, { balance: nextBal });
+      if (res === false) {
+        setCardError('Gagal menyimpan Saldo Awal rekening ke database.');
+        return false;
+      }
+      return true;
+    } catch (err) {
+      setCardError(
+        err instanceof Error ? err.message : 'Gagal menyimpan Saldo Awal rekening.'
+      );
+      return false;
+    }
+  };
+
+  const handleDeleteClick = async (acc: AccountProjectionRow) => {
+    if (isBossMode || deletingAccId) return;
+    setDeletingAccId(acc.id);
+    setCardError(null);
+    try {
+      const res = await onDeleteAccount(acc.id);
+      if (res === false) {
+        setCardError(`Gagal menghapus rekening "${acc.name}".`);
+      }
+    } catch (err) {
+      setCardError(
+        err instanceof Error ? err.message : `Gagal menghapus rekening "${acc.name}".`
+      );
+    } finally {
+      setDeletingAccId(null);
+    }
+  };
+
+  const handleSeedClick = async () => {
+    if (!onSeedDefaultAccounts || seedingDefaults || isBossMode) return;
+    setSeedingDefaults(true);
+    setCardError(null);
+    try {
+      await onSeedDefaultAccounts();
+    } catch (err) {
+      setCardError(
+        err instanceof Error ? err.message : 'Gagal mengisi 5 rekening default ke tabel balances.'
+      );
+    } finally {
+      setSeedingDefaults(false);
+    }
+  };
+
+  const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingAdd || isBossMode) return;
     const cleanName = newAccName.trim();
-    if (!cleanName) return;
+    if (!cleanName) {
+      setCardError('Nama rekening wajib diisi.');
+      return;
+    }
     const parsed = Number(newAccBalance || 0);
     const safeBal = Number.isFinite(parsed) ? Math.round(parsed) : 0;
-    onAddAccount(cleanName, safeBal);
-    setNewAccName('');
-    setNewAccBalance('0');
-    setAddingAccount(false);
+
+    setSavingAdd(true);
+    setCardError(null);
+    try {
+      const res = await onAddAccount(cleanName, safeBal);
+      if (res === false) {
+        setCardError('Gagal menambahkan rekening baru ke database.');
+        return;
+      }
+      setNewAccName('');
+      setNewAccBalance('0');
+      setAddingAccount(false);
+    } catch (err) {
+      setCardError(
+        err instanceof Error ? err.message : 'Gagal menambahkan rekening baru.'
+      );
+    } finally {
+      setSavingAdd(false);
+    }
   };
 
   const isMinusTotal = totalEndingBalance < 0;
@@ -190,7 +347,8 @@ export const AccountBalanceTableCard: React.FC<AccountBalanceTableCardProps> = (
         <div className="flex flex-wrap items-center gap-2.5">
           <div>
             <h2 className="text-sm sm:text-base font-bold tracking-tight">
-              Detail Saldo Rekening &amp; Ending Balance Per {formatDocumentDate(asOfDate)}
+              Detail Saldo Rekening &amp; Ending Balance Per{' '}
+              {formatDocumentDate(normalizedAsOfDate)}
             </h2>
             <p className="text-[11px] text-slate-300 mt-0.5">
               Input Saldo Awal per rekening, Saldo Akhir terhitung otomatis dari Realisasi.
@@ -204,21 +362,22 @@ export const AccountBalanceTableCard: React.FC<AccountBalanceTableCardProps> = (
                   <input
                     type="date"
                     aria-label="Tanggal saldo rekening"
-                    value={asOfDate}
+                    disabled={savingDate}
+                    value={normalizedAsOfDate}
                     onChange={(e) => {
                       if (e.target.value) {
-                        onUpdateAsOfDate(e.target.value);
-                        setEditingDate(false);
+                        void handleDateChange(e.target.value);
                       }
                     }}
-                    className="text-xs font-medium bg-transparent focus:outline-none"
+                    className="text-xs font-medium bg-transparent focus:outline-none disabled:opacity-60"
                   />
                   <button
                     type="button"
+                    disabled={savingDate}
                     onClick={() => setEditingDate(false)}
                     className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
                   >
-                    Selesai
+                    {savingDate ? 'Menyimpan...' : 'Selesai'}
                   </button>
                 </div>
               ) : (
@@ -239,6 +398,7 @@ export const AccountBalanceTableCard: React.FC<AccountBalanceTableCardProps> = (
           <button
             type="button"
             onClick={() => {
+              setCardError(null);
               setAddingAccount(true);
               setNewAccName('');
               setNewAccBalance('0');
@@ -250,6 +410,22 @@ export const AccountBalanceTableCard: React.FC<AccountBalanceTableCardProps> = (
           </button>
         )}
       </div>
+
+      {cardError && (
+        <div
+          role="alert"
+          className="px-4 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-700 flex items-center justify-between gap-2"
+        >
+          <span>{cardError}</span>
+          <button
+            type="button"
+            onClick={() => setCardError(null)}
+            className="font-semibold hover:underline shrink-0 cursor-pointer"
+          >
+            Tutup
+          </button>
+        </div>
+      )}
 
       {/* 3-Column Table (No per-account Saldo Akhir, no horizontal scroll) */}
       <table className="w-full text-left border-collapse">
@@ -263,6 +439,42 @@ export const AccountBalanceTableCard: React.FC<AccountBalanceTableCardProps> = (
           </tr>
         </thead>
         <tbody>
+          {accounts.length === 0 && !addingAccount && (
+            <tr className="border-b border-slate-200 bg-slate-50/40">
+              <td colSpan={isBossMode ? 2 : 3} className="py-6 px-4 text-center">
+                <p className="text-xs sm:text-sm font-medium text-slate-600">
+                  Belum ada data rekening di tabel <span className="font-mono font-semibold">balances</span> (0 records).
+                </p>
+                {!isBossMode && (
+                  <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCardError(null);
+                        setAddingAccount(true);
+                        setNewAccName('');
+                        setNewAccBalance('0');
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Tambah Rekening
+                    </button>
+                    {onSeedDefaultAccounts && (
+                      <button
+                        type="button"
+                        disabled={seedingDefaults}
+                        onClick={() => void handleSeedClick()}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-md cursor-pointer disabled:opacity-60"
+                      >
+                        {seedingDefaults ? 'Menyimpan...' : 'Isi 5 Rekening Default ke Balances'}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </td>
+            </tr>
+          )}
           {accounts.map((acc) => (
             <tr
               key={acc.id}
@@ -280,20 +492,29 @@ export const AccountBalanceTableCard: React.FC<AccountBalanceTableCardProps> = (
                       ref={nameInputRef}
                       type="text"
                       aria-label={`Edit nama rekening ${acc.name}`}
+                      disabled={savingNameId === acc.id}
                       value={nameDraft}
                       onChange={(e) => setNameDraft(e.target.value)}
-                      onBlur={() => commitNameEdit(acc)}
+                      onBlur={() => void commitNameEdit(acc)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           e.preventDefault();
-                          commitNameEdit(acc);
+                          void commitNameEdit(acc);
                         } else if (e.key === 'Escape') {
+                          if (savingNameId === acc.id) return;
+                          nameCommittingRef.current = true;
                           setEditingNameId(null);
                           setNameDraft(acc.name);
+                          window.setTimeout(() => {
+                            nameCommittingRef.current = false;
+                          }, 0);
                         }
                       }}
-                      className="w-full max-w-md px-2.5 py-1 text-xs sm:text-sm font-medium bg-white border border-slate-900 rounded-md text-slate-900 focus:outline-none"
+                      className="w-full max-w-md px-2.5 py-1 text-xs sm:text-sm font-medium bg-white border border-slate-900 rounded-md text-slate-900 focus:outline-none disabled:bg-slate-100"
                     />
+                    {savingNameId === acc.id && (
+                      <span className="text-[11px] text-slate-500">Menyimpan...</span>
+                    )}
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-center gap-2">
@@ -313,9 +534,9 @@ export const AccountBalanceTableCard: React.FC<AccountBalanceTableCardProps> = (
               <td className="py-2 px-4 text-right align-middle whitespace-nowrap">
                 <InlineSaldoAwalCell
                   value={acc.openingBalance}
-                  disabled={isBossMode}
+                  disabled={isBossMode || deletingAccId === acc.id}
                   accountName={acc.name}
-                  onCommit={(nextBal) => onUpdateAccount(acc.id, { balance: nextBal })}
+                  onCommit={(nextBal) => handleBalanceCommit(acc.id, nextBal)}
                 />
               </td>
 
@@ -325,19 +546,21 @@ export const AccountBalanceTableCard: React.FC<AccountBalanceTableCardProps> = (
                   <div className="inline-flex items-center justify-end gap-1">
                     <button
                       type="button"
+                      disabled={Boolean(deletingAccId)}
                       onClick={() => startEditingName(acc)}
                       title="Edit Nama Rekening"
                       aria-label={`Edit nama rekening ${acc.name}`}
-                      className="p-1.5 text-slate-400 hover:text-slate-900 hover:bg-slate-200/70 rounded transition-colors cursor-pointer"
+                      className="p-1.5 text-slate-400 hover:text-slate-900 hover:bg-slate-200/70 rounded transition-colors cursor-pointer disabled:opacity-50"
                     >
                       <Pencil className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
-                      onClick={() => onDeleteAccount(acc.id)}
-                      title="Hapus Rekening"
+                      disabled={Boolean(deletingAccId)}
+                      onClick={() => void handleDeleteClick(acc)}
+                      title="Hapus Rekening (Soft Delete)"
                       aria-label={`Hapus rekening ${acc.name}`}
-                      className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                      className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -351,17 +574,18 @@ export const AccountBalanceTableCard: React.FC<AccountBalanceTableCardProps> = (
             <tr className="bg-slate-50 border-b border-slate-300">
               <td className="py-2.5 px-4" colSpan={3}>
                 <form
-                  onSubmit={handleAddSubmit}
+                  onSubmit={(e) => void handleAddSubmit(e)}
                   className="flex flex-col sm:flex-row sm:items-center gap-2"
                 >
                   <input
                     type="text"
                     required
                     autoFocus
+                    disabled={savingAdd}
                     value={newAccName}
                     onChange={(e) => setNewAccName(e.target.value)}
                     placeholder="Nama Rekening Baru (contoh: BCA Operasional)"
-                    className="flex-1 px-3 py-1.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                    className="flex-1 px-3 py-1.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-slate-100"
                   />
                   <div className="relative sm:w-48">
                     <span className="text-xs font-mono text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
@@ -369,22 +593,28 @@ export const AccountBalanceTableCard: React.FC<AccountBalanceTableCardProps> = (
                     </span>
                     <RupiahInput
                       allowNegative
+                      disabled={savingAdd}
                       value={newAccBalance}
                       onValueChange={setNewAccBalance}
-                      className="w-full pl-8 pr-2.5 py-1.5 text-right text-xs sm:text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                      className="w-full pl-8 pr-2.5 py-1.5 text-right text-xs sm:text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-slate-100"
                     />
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="submit"
-                      className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer"
+                      disabled={savingAdd}
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer disabled:opacity-60"
                     >
-                      Simpan
+                      {savingAdd ? 'Menyimpan...' : 'Simpan'}
                     </button>
                     <button
                       type="button"
-                      onClick={() => setAddingAccount(false)}
-                      className="px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-300 hover:bg-slate-100 rounded-md cursor-pointer"
+                      disabled={savingAdd}
+                      onClick={() => {
+                        setAddingAccount(false);
+                        setCardError(null);
+                      }}
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-300 hover:bg-slate-100 rounded-md cursor-pointer disabled:opacity-50"
                     >
                       Batal
                     </button>

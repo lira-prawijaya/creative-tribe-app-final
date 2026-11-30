@@ -14,6 +14,19 @@ import {
   X,
 } from 'lucide-react';
 import {
+  addAccountAndOpeningBalance,
+  deleteBankAccount,
+  fetchBalances,
+  getCachedBalances,
+  getSelectedBalanceDateLocal,
+  renameBankAccount,
+  saveAllOpeningBalances,
+  saveOpeningBalance as saveOpeningBalanceToBalances,
+  seedDefaultAccountsToBalances,
+  setSelectedBalanceDateLocal,
+  subscribeBalances,
+} from '../services/balanceService';
+import {
   createDefaultBossReportMonth,
   generateBossRowId,
   saveBossReportMonth,
@@ -34,6 +47,7 @@ import { ClientInvoice } from '../types/clientInvoice';
 import { InvestmentAsset } from '../types/investment';
 import { OpexItem } from '../types/opex';
 import { PurchaseOrder } from '../types/po';
+import { ProjectionManualItem } from '../types/projectionManualItem';
 import {
   addMonthsToKey,
   BossReportComputedRow,
@@ -48,7 +62,7 @@ import {
   formatMonthKeyParts,
   normalizeMonthKeyYYYYMM,
 } from '../utils/bossReportCalc';
-import { formatIDR, getTodayISODate } from '../utils/format';
+import { formatIDR, getTodayISODate, normalizeToIsoDate } from '../utils/format';
 import {
   exportBalanceReportToExcel,
   exportBalanceReportToPDF,
@@ -85,6 +99,7 @@ interface BalanceRealisasiViewProps {
   clientInvoices: ClientInvoice[];
   opexItems?: OpexItem[];
   investments?: InvestmentAsset[];
+  projectionManualItems?: ProjectionManualItem[];
   bossReportMonths: Record<string, BossReportMonthData>;
   auditLogs?: AuditLogEntry[];
   currentActor?: AuditActor;
@@ -425,6 +440,7 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
   clientInvoices,
   opexItems = [],
   investments = [],
+  projectionManualItems = [],
   bossReportMonths,
   auditLogs = [],
   currentActor,
@@ -552,11 +568,15 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
     }
   };
 
+  const lastRequestedRangeRef = useRef<string | null>(null);
   useEffect(() => {
     if (!onLoadRangeData) return;
     if (isInvalidPeriodRange || isExceedingMaxRange) return;
+    const rangeKey = `${activeStartMonthKey}::${activeEndMonthKey}`;
+    if (lastRequestedRangeRef.current === rangeKey) return;
 
     const timer = window.setTimeout(() => {
+      lastRequestedRangeRef.current = rangeKey;
       void onLoadRangeData(activeStartMonthKey, activeEndMonthKey);
     }, 300);
 
@@ -609,20 +629,69 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
     [selectedMonthKey]
   );
 
-  const activeMonthData: BossReportMonthData = useMemo(() => {
-    return (
-      bossReportMonths[selectedMonthKey] ?? createDefaultBossReportMonth(selectedMonthKey)
-    );
-  }, [bossReportMonths, selectedMonthKey]);
+  const [balanceAsOfDate, setBalanceAsOfDate] = useState<string>(() =>
+    getSelectedBalanceDateLocal()
+  );
+  const [liveBalanceAccounts, setLiveBalanceAccounts] = useState<BankAccountRow[] | null>(
+    () => getCachedBalances()
+  );
 
   useEffect(() => {
-    setOpeningBalanceDraft(
-      typeof activeMonthData.manualOpeningBalance === 'number' &&
-        Number.isFinite(activeMonthData.manualOpeningBalance)
-        ? String(activeMonthData.manualOpeningBalance)
-        : ''
+    const unsub = subscribeBalances((snapshot) => {
+      if (snapshot.accounts !== null) {
+        setLiveBalanceAccounts(snapshot.accounts);
+      }
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchBalances()
+      .then((res) => {
+        if (!cancelled) {
+          setLiveBalanceAccounts(res.accounts);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.error('[BalanceRealisasiView] Gagal memuat tabel balances:', err);
+          const msg = err instanceof Error ? err.message : String(err);
+          setExportError(`Gagal: ${msg}`);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const activeMonthData: BossReportMonthData = useMemo(() => {
+    const base =
+      bossReportMonths[selectedMonthKey] ?? createDefaultBossReportMonth(selectedMonthKey);
+    // Sumber data tunggal untuk rekening & saldo awal adalah tabel `balances` (jika 0 records -> [])
+    const accountsToUse = liveBalanceAccounts ?? [];
+    const sum = accountsToUse.reduce(
+      (s, a) => s + (Number.isFinite(a.balance) ? a.balance : 0),
+      0
     );
-  }, [selectedMonthKey, activeMonthData.manualOpeningBalance]);
+    const { manualOpeningBalance: _ignored, ...rest } = base;
+    void _ignored;
+    return {
+      ...rest,
+      asOfDate: balanceAsOfDate,
+      accounts: accountsToUse,
+      ...(sum === 0 ? { manualOpeningBalance: 0 } : {}),
+    };
+  }, [bossReportMonths, selectedMonthKey, liveBalanceAccounts, balanceAsOfDate]);
+
+  useEffect(() => {
+    const sum = (liveBalanceAccounts ?? []).reduce(
+      (s, a) => s + (Number.isFinite(a.balance) ? a.balance : 0),
+      0
+    );
+    const nextDraft = sum !== 0 ? String(sum) : '';
+    setOpeningBalanceDraft((prev) => (prev === nextDraft ? prev : nextDraft));
+  }, [selectedMonthKey, liveBalanceAccounts]);
 
   const effectiveMonthData: BossReportMonthData = useMemo(() => {
     const trimmed = openingBalanceDraft.trim();
@@ -639,12 +708,11 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
   }, [activeMonthData, openingBalanceDraft]);
 
   const autoPreviewMonthsMap = useMemo(() => {
-    if (effectiveMonthData === activeMonthData) return bossReportMonths;
     return {
       ...bossReportMonths,
       [selectedMonthKey]: effectiveMonthData,
     };
-  }, [bossReportMonths, selectedMonthKey, effectiveMonthData, activeMonthData]);
+  }, [bossReportMonths, selectedMonthKey, effectiveMonthData]);
 
   const viewModel = useMemo(
     () =>
@@ -656,7 +724,7 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
         clientInvoices,
         opexItems,
         investments,
-        { cutoffPeriod }
+        { cutoffPeriod, projectionManualItems }
       ),
     [
       activeStartMonthKey,
@@ -667,6 +735,7 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
       opexItems,
       investments,
       cutoffPeriod,
+      projectionManualItems,
     ]
   );
 
@@ -727,7 +796,7 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
     for (const row of paidCashInRows) {
       if (row.cashInSource === 'investmentDisbursement') {
         disbursementCount += 1;
-      } else if (row.cashInSource === 'manual') {
+      } else if (row.cashInSource === 'manual' || row.source === 'Manual') {
         manualCount += 1;
       } else {
         invoiceCount += 1;
@@ -743,6 +812,11 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
 
   const filteredPaidCashInRows = useMemo(() => {
     if (cashInSourceFilter === 'all') return paidCashInRows;
+    if (cashInSourceFilter === 'manual') {
+      return paidCashInRows.filter(
+        (row) => row.cashInSource === 'manual' || row.source === 'Manual'
+      );
+    }
     return paidCashInRows.filter(
       (row) => (row.cashInSource ?? 'invoice') === cashInSourceFilter
     );
@@ -770,7 +844,7 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
         opexItems,
         investments,
         activeEndMonthKey,
-        { cutoffPeriod }
+        { cutoffPeriod, projectionManualItems }
       ),
     [
       activeStartMonthKey,
@@ -781,6 +855,7 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
       opexItems,
       investments,
       cutoffPeriod,
+      projectionManualItems,
     ]
   );
 
@@ -795,9 +870,9 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
       opexItems,
       investments,
       bossReportMonths,
-      { cutoffPeriod }
+      { cutoffPeriod, projectionManualItems }
     ).saldoAwal;
-  }, [selectedMonthKey, activeMonthData, orders, clientInvoices, opexItems, investments, bossReportMonths, cutoffPeriod]);
+  }, [selectedMonthKey, activeMonthData, orders, clientInvoices, opexItems, investments, bossReportMonths, cutoffPeriod, projectionManualItems]);
 
   const persistMonthFor = async (
     targetMonthKey: string,
@@ -851,159 +926,244 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
   const persistMonth = (updater: (prev: BossReportMonthData) => BossReportMonthData) =>
     persistMonthFor(selectedMonthKey, updater);
 
-  // --- Saldo Awal & Account handlers (shared state with Projection) ---
-  const handleSaveOpeningBalance = (e: React.FormEvent) => {
+  // --- Saldo Awal & Account handlers (strictly via tabel `balances`) ---
+  const handleSaveOpeningBalance = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isBossMode) return;
     const trimmed = openingBalanceDraft.trim();
+    const currentAccounts = activeMonthData.accounts;
+    const primaryAcc =
+      currentAccounts.find((a) => a.isPrimary) ?? currentAccounts[0];
+    if (!primaryAcc) {
+      setExportError('Gagal: Belum ada rekening di tabel balances. Tambahkan rekening dulu.');
+      return;
+    }
+
     if (!trimmed || trimmed === '-') {
-      persistMonth((prev) => {
-        const { manualOpeningBalance: _removed, ...rest } = prev;
-        void _removed;
-        return rest;
-      });
-      setOpeningBalanceDraft('');
-      setCopyFeedback(
-        `Saldo Awal ${viewModel.monthFullLabel} dikembalikan ke otomatis (sisa bulan lalu ${viewModel.previousMonthLabel}).`
-      );
-      window.setTimeout(() => setCopyFeedback(null), 4000);
+      try {
+        setExportError(null);
+        const refreshed = await saveAllOpeningBalances(
+          currentAccounts.map((a) => ({ ...a, balance: 0 }))
+        );
+        setLiveBalanceAccounts(refreshed.accounts);
+        setOpeningBalanceDraft('');
+        setCopyFeedback('Saldo Awal direset ke Rp 0 di tabel balances.');
+        window.setTimeout(() => setCopyFeedback(null), 4000);
+      } catch (err) {
+        console.error('[BalanceRealisasiView] reset opening balance error:', err);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        setExportError(`Gagal: ${errMsg}`);
+      }
       return;
     }
 
     const parsed = Number(trimmed);
-    if (!Number.isFinite(parsed)) return;
+    if (!Number.isFinite(parsed)) {
+      setExportError('Gagal: Nominal Saldo Awal tidak valid.');
+      return;
+    }
     const safeOpening = Math.round(parsed);
+    const otherAccountsSum = currentAccounts
+      .filter((a) => a.id !== primaryAcc.id)
+      .reduce((s, a) => s + (Number.isFinite(a.balance) ? a.balance : 0), 0);
+    const primaryTargetBalance = safeOpening - otherAccountsSum;
 
-    persistMonth((prev) => ({
-      ...prev,
-      manualOpeningBalance: safeOpening,
-    }));
-    setCopyFeedback(
-      `Saldo Awal ${viewModel.monthFullLabel} disimpan: ${formatSignedCurrency(safeOpening)}.`
-    );
-    window.setTimeout(() => setCopyFeedback(null), 4000);
+    try {
+      setExportError(null);
+      const refreshed = await saveOpeningBalanceToBalances({
+        accountId: primaryAcc.id,
+        accountName: primaryAcc.name,
+        openingBalance: primaryTargetBalance,
+      });
+      setLiveBalanceAccounts(refreshed.accounts);
+      setCopyFeedback(
+        `Saldo Awal ${viewModel.monthFullLabel} berhasil disimpan ke tabel balances: ${formatSignedCurrency(safeOpening)}.`
+      );
+      window.setTimeout(() => setCopyFeedback(null), 4000);
+    } catch (err) {
+      console.error('[BalanceRealisasiView] handleSaveOpeningBalance error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setExportError(`Gagal: ${errMsg}`);
+    }
   };
 
-  const handleResetOpeningBalanceAuto = () => {
+  const handleResetOpeningBalanceAuto = async () => {
     if (isBossMode) return;
-    persistMonth((prev) => {
-      const { manualOpeningBalance: _removed, ...rest } = prev;
-      void _removed;
-      return rest;
-    });
-    setOpeningBalanceDraft('');
-    setCopyFeedback(
-      `Saldo Awal ${viewModel.monthFullLabel} menggunakan otomatis sisa bulan lalu (${viewModel.previousMonthLabel}).`
-    );
-    window.setTimeout(() => setCopyFeedback(null), 4000);
+    const currentAccounts = activeMonthData.accounts;
+    try {
+      setExportError(null);
+      const refreshed = await saveAllOpeningBalances(
+        currentAccounts.map((a) => ({ ...a, balance: 0 }))
+      );
+      setLiveBalanceAccounts(refreshed.accounts);
+      setOpeningBalanceDraft('');
+      setCopyFeedback('Saldo Awal direset ke Rp 0 di tabel balances.');
+      window.setTimeout(() => setCopyFeedback(null), 4000);
+    } catch (err) {
+      console.error('[BalanceRealisasiView] handleResetOpeningBalanceAuto error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setExportError(`Gagal: ${errMsg}`);
+    }
   };
 
-  const handleUpdateAsOfDate = (nextDate: string) => {
-    if (!nextDate) return;
-    persistMonth((prev) => ({ ...prev, asOfDate: nextDate }));
+  const handleUpdateAsOfDate = async (nextDate: string): Promise<boolean> => {
+    if (isBossMode) return false;
+    const cleanDate = normalizeToIsoDate(nextDate);
+    if (!cleanDate) {
+      const msg = 'Format tanggal saldo rekening tidak valid.';
+      setExportError(`Gagal: ${msg}`);
+      throw new Error(msg);
+    }
+
+    try {
+      setExportError(null);
+      setSelectedBalanceDateLocal(cleanDate);
+      setBalanceAsOfDate(cleanDate);
+      const res = await fetchBalances();
+      setLiveBalanceAccounts(res.accounts);
+      setCopyFeedback(`Tanggal tampilan diubah ke Per ${cleanDate}.`);
+      window.setTimeout(() => setCopyFeedback(null), 3500);
+      return true;
+    } catch (err) {
+      console.error('[BalanceRealisasiView] handleUpdateAsOfDate error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const fullErr = `Gagal: ${errMsg}`;
+      setExportError(fullErr);
+      throw new Error(fullErr);
+    }
   };
 
-  const handleUpdateAccount = (
+  const handleUpdateAccount = async (
     accId: string,
     patch: Partial<Pick<BankAccountRow, 'name' | 'balance'>>
-  ) => {
-    persistMonth((prev) => {
-      const prevDisplayed =
-        balanceAccountDetails.find((a) => a.id === accId)?.openingBalance ?? 0;
-      const nextAccounts = prev.accounts.map((acc) =>
-        acc.id === accId ? { ...acc, ...patch } : acc
-      );
-      if (patch.balance !== undefined) {
-        if (prev.manualOpeningBalance !== undefined) {
-          const delta = patch.balance - prevDisplayed;
-          return {
-            ...prev,
-            accounts: nextAccounts,
-            manualOpeningBalance: Math.round(prev.manualOpeningBalance + delta),
-          };
-        }
-        const nextSum = nextAccounts.reduce(
-          (sum, acc) => sum + (Number.isFinite(acc.balance) ? acc.balance : 0),
-          0
-        );
-        if (nextSum === 0 && viewModel.hasPreviousMonthData) {
-          return {
-            ...prev,
-            accounts: nextAccounts,
-            manualOpeningBalance: 0,
-          };
-        }
+  ): Promise<boolean> => {
+    if (isBossMode) return false;
+    const targetAcc = balanceAccountDetails.find((a) => a.id === accId);
+    if (!targetAcc) {
+      const fullErr = 'Gagal: Rekening tidak ditemukan di daftar balances.';
+      setExportError(fullErr);
+      throw new Error(fullErr);
+    }
+
+    if (patch.balance !== undefined) {
+      try {
+        setExportError(null);
+        const refreshed = await saveOpeningBalanceToBalances({
+          accountId: accId,
+          accountName: targetAcc.name,
+          openingBalance: patch.balance,
+        });
+        setLiveBalanceAccounts(refreshed.accounts);
+        setCopyFeedback(`Saldo Awal ${targetAcc.name} berhasil disimpan.`);
+        window.setTimeout(() => setCopyFeedback(null), 3500);
+        return true;
+      } catch (err) {
+        console.error('[BalanceRealisasiView] saveOpeningBalance error:', err);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const fullErr = `Gagal: ${errMsg}`;
+        setExportError(fullErr);
+        throw new Error(fullErr);
       }
-      return {
-        ...prev,
-        accounts: nextAccounts,
-      };
-    });
+    }
+
+    if (patch.name !== undefined) {
+      try {
+        setExportError(null);
+        const refreshed = await renameBankAccount({
+          accountId: accId,
+          oldName: targetAcc.name,
+          newName: patch.name,
+        });
+        setLiveBalanceAccounts(refreshed.accounts);
+        setCopyFeedback('Nama rekening berhasil diperbarui.');
+        window.setTimeout(() => setCopyFeedback(null), 3500);
+        return true;
+      } catch (err) {
+        console.error('[BalanceRealisasiView] renameBankAccount error:', err);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const fullErr = `Gagal: ${errMsg}`;
+        setExportError(fullErr);
+        throw new Error(fullErr);
+      }
+    }
+
+    return false;
   };
 
-  const handleDeleteAccount = (accId: string) => {
-    persistMonth((prev) => {
-      const targetAcc = balanceAccountDetails.find((a) => a.id === accId);
-      const removedBal = targetAcc?.openingBalance ?? 0;
-      const filtered = prev.accounts.filter((acc) => acc.id !== accId);
-      const hasPrimary = filtered.some((acc) => acc.isPrimary);
-      const nextAccounts =
-        !hasPrimary && filtered.length > 0
-          ? filtered.map((acc, idx) => (idx === 0 ? { ...acc, isPrimary: true } : acc))
-          : filtered;
-
-      if (prev.manualOpeningBalance !== undefined) {
-        return {
-          ...prev,
-          accounts: nextAccounts,
-          manualOpeningBalance: Math.round(prev.manualOpeningBalance - removedBal),
-        };
-      }
-      const nextSum = nextAccounts.reduce(
-        (sum, acc) => sum + (Number.isFinite(acc.balance) ? acc.balance : 0),
-        0
-      );
-      if (nextSum === 0 && viewModel.hasPreviousMonthData) {
-        return {
-          ...prev,
-          accounts: nextAccounts,
-          manualOpeningBalance: 0,
-        };
-      }
-      return {
-        ...prev,
-        accounts: nextAccounts,
-      };
-    });
+  const handleDeleteAccount = async (accId: string): Promise<boolean> => {
+    if (isBossMode) return false;
+    const targetAcc = balanceAccountDetails.find((a) => a.id === accId);
+    try {
+      setExportError(null);
+      const refreshed = await deleteBankAccount({
+        accountId: accId,
+        accountName: targetAcc?.name ?? '',
+      });
+      setLiveBalanceAccounts(refreshed.accounts);
+      setCopyFeedback('Rekening berhasil dihapus.');
+      window.setTimeout(() => setCopyFeedback(null), 3500);
+      return true;
+    } catch (err) {
+      console.error('[BalanceRealisasiView] handleDeleteAccount error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const fullErr = `Gagal: ${errMsg}`;
+      setExportError(fullErr);
+      throw new Error(fullErr);
+    }
   };
 
-  const handleAddAccount = (cleanName: string, safeBal: number) => {
-    persistMonth((prev) => {
-      const nextAccounts: BankAccountRow[] = [
-        ...prev.accounts,
-        {
-          id: generateBossRowId('acc'),
-          name: cleanName,
-          balance: safeBal,
-          ...(prev.accounts.length === 0 ? { isPrimary: true } : {}),
-        },
-      ];
-      if (prev.manualOpeningBalance !== undefined) {
-        return {
-          ...prev,
-          accounts: nextAccounts,
-          manualOpeningBalance: Math.round(prev.manualOpeningBalance + safeBal),
-        };
-      }
-      return {
-        ...prev,
-        accounts: nextAccounts,
-      };
-    });
+  const handleAddAccount = async (
+    cleanName: string,
+    safeBal: number
+  ): Promise<boolean> => {
+    if (isBossMode) return false;
+    const trimmedName = cleanName.trim();
+    if (!trimmedName) {
+      const msg = 'Gagal: Nama rekening wajib diisi.';
+      setExportError(msg);
+      throw new Error(msg);
+    }
+
+    try {
+      setExportError(null);
+      const refreshed = await addAccountAndOpeningBalance({
+        name: trimmedName,
+        openingBalance: safeBal,
+      });
+      setLiveBalanceAccounts(refreshed.accounts);
+      setCopyFeedback(`Rekening "${trimmedName}" berhasil ditambahkan.`);
+      window.setTimeout(() => setCopyFeedback(null), 3500);
+      return true;
+    } catch (err) {
+      console.error('[BalanceRealisasiView] handleAddAccount error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const fullErr = `Gagal: ${errMsg}`;
+      setExportError(fullErr);
+      throw new Error(fullErr);
+    }
+  };
+
+  const handleSeedDefaultAccounts = async (): Promise<boolean> => {
+    if (isBossMode) return false;
+    try {
+      setExportError(null);
+      const refreshed = await seedDefaultAccountsToBalances();
+      setLiveBalanceAccounts(refreshed.accounts);
+      setCopyFeedback('5 rekening default berhasil disimpan ke tabel balances.');
+      window.setTimeout(() => setCopyFeedback(null), 3500);
+      return true;
+    } catch (err) {
+      console.error('[BalanceRealisasiView] handleSeedDefaultAccounts error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const fullErr = `Gagal: ${errMsg}`;
+      setExportError(fullErr);
+      throw new Error(fullErr);
+    }
   };
 
   // --- Copy Bulan Lalu ---
-  const handleCopyPreviousMonth = () => {
+  const handleCopyPreviousMonth = async () => {
+    if (isBossMode) return;
     const prevKey = addMonthsToKey(selectedMonthKey, -1);
     const prevMonth = bossReportMonths[prevKey];
     const prevLabel = formatBossMonthFullLabel(prevKey);
@@ -1023,9 +1183,7 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
     const prevHasAccounts = Boolean(
       prevEndingAccounts.some((acc) => acc.endingBalance !== 0)
     );
-    const currAllZeroAccounts = activeMonthData.accounts.every((acc) => acc.balance === 0);
-
-    if (!prevMonth && prevEndingRealisasi === 0) {
+    if (!prevMonth && prevEndingRealisasi === 0 && !prevHasAccounts) {
       setCopyFeedback(
         `Belum ada data Saldo Awal atau Saldo Rekening di ${prevLabel} untuk disalin.`
       );
@@ -1033,27 +1191,38 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
       return;
     }
 
-    const shouldCopyAccounts = Boolean(currAllZeroAccounts && prevHasAccounts);
-    const copiedAccounts: BankAccountRow[] = prevEndingAccounts.map((acc) => ({
-      id: acc.id,
-      name: acc.name,
-      balance: acc.endingBalance,
-      ...(acc.isPrimary ? { isPrimary: true } : {}),
-    }));
+    const copiedAccounts: BankAccountRow[] =
+      prevEndingAccounts.length > 0
+        ? prevEndingAccounts.map((acc) => ({
+            id: acc.id,
+            name: acc.name,
+            balance: acc.endingBalance,
+            ...(acc.isPrimary ? { isPrimary: true } : {}),
+          }))
+        : (liveBalanceAccounts ?? []).map((acc, idx) => ({
+            ...acc,
+            balance: idx === 0 ? prevEndingRealisasi : 0,
+          }));
 
-    persistMonth((prev) => ({
-      ...prev,
-      manualOpeningBalance: prevEndingRealisasi,
-      ...(shouldCopyAccounts ? { accounts: copiedAccounts } : {}),
-    }));
-    setOpeningBalanceDraft(String(prevEndingRealisasi));
+    if (copiedAccounts.length === 0) {
+      setExportError('Gagal: Belum ada rekening di tabel balances. Tambahkan rekening terlebih dahulu.');
+      return;
+    }
 
-    setCopyFeedback(
-      `Berhasil copy Saldo Awal (${formatSignedCurrency(prevEndingRealisasi)})${
-        shouldCopyAccounts ? ' & Saldo Rekening' : ''
-      } dari ${prevLabel}.`
-    );
-    window.setTimeout(() => setCopyFeedback(null), 4500);
+    try {
+      setExportError(null);
+      const refreshed = await saveAllOpeningBalances(copiedAccounts);
+      setLiveBalanceAccounts(refreshed.accounts);
+      setOpeningBalanceDraft(String(prevEndingRealisasi));
+      setCopyFeedback(
+        `Berhasil copy Saldo Awal (${formatSignedCurrency(prevEndingRealisasi)}) & Saldo Rekening dari ${prevLabel} ke tabel balances.`
+      );
+      window.setTimeout(() => setCopyFeedback(null), 4500);
+    } catch (err) {
+      console.error('[BalanceRealisasiView] handleCopyPreviousMonth error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setExportError(`Gagal: ${errMsg}`);
+    }
   };
 
   // --- Row edit & Realisasi & Paid revision handlers (shared with Projection) ---
@@ -1776,7 +1945,16 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
     });
   };
 
-  if (isLoading) {
+  const showInitialSkeleton =
+    isLoading &&
+    orders.length === 0 &&
+    clientInvoices.length === 0 &&
+    opexItems.length === 0 &&
+    investments.length === 0 &&
+    projectionManualItems.length === 0 &&
+    Object.keys(bossReportMonths).length === 0;
+
+  if (showInitialSkeleton) {
     return (
       <div className="space-y-4">
         <div className="h-14 bg-white border border-slate-200 rounded-xl animate-pulse" />
@@ -2115,7 +2293,7 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
       {/* 1. DETAIL SALDO REKENING & ENDING BALANCE (4 KOLOM SEDERHANA)     */}
       {/* ================================================================= */}
       <AccountBalanceTableCard
-        asOfDate={viewModel.asOfDate}
+        asOfDate={balanceAsOfDate}
         accounts={balanceAccountDetails}
         totalOpeningBalance={viewModel.saldoAwal}
         totalEndingBalance={viewModel.endingBalanceRealisasi}
@@ -2124,6 +2302,7 @@ export const BalanceRealisasiView: React.FC<BalanceRealisasiViewProps> = ({
         onUpdateAccount={handleUpdateAccount}
         onAddAccount={handleAddAccount}
         onDeleteAccount={handleDeleteAccount}
+        onSeedDefaultAccounts={handleSeedDefaultAccounts}
         onBackToProjection={onSwitchToProjection}
       />
 

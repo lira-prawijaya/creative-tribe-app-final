@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   ChevronLeft,
@@ -57,9 +57,12 @@ import {
   normalizeToIsoDate,
 } from '../utils/format';
 import {
+  addMonthsKeepingDay,
   addMonthsToInvestmentKey,
   buildInvestmentSchedule,
+  computeAnnuityMonthlyInstallment,
   computeBonusForAmount,
+  computeFullBalloonTotalInterest,
   computeInvestmentPortfolioTotals,
   computeLoanEndDate,
   computeMonthlyInterestForBalance,
@@ -70,6 +73,7 @@ import {
   getEffectiveAssetBonusAmount,
   getEffectiveAssetBonusDate,
   getEffectiveAssetEndDate,
+  getEffectiveAssetInstallmentStartDate,
   getEffectiveAssetStartDate,
   getInvestmentInstallmentForMonth,
   InvestmentInstallmentRow,
@@ -245,36 +249,60 @@ function getInstallmentDueBadge(params: {
 }
 
 function getAssetTableMonthlyBunga(asset: InvestmentAsset): number {
+  if (asset.interestInputType === 'PERCENT') {
+    const monthlyRate = Math.max(0, Number(asset.monthlyInterestRate) || 0) / 100;
+    return Math.round(Math.max(0, Number(asset.principalAmount) || 0) * monthlyRate);
+  }
+  if (asset.paymentMethod === 'FULL_BALLOON') {
+    const tenor = Math.max(1, Math.round(Number(asset.tenorMonths) || 1));
+    return Math.round(Math.max(0, Number(asset.monthlyInterestAmount) || 0) / tenor);
+  }
   if (asset.paymentMethod === 'ANUITAS') {
-    if (asset.interestInputType === 'RP' && (asset.monthlyInstallment || 0) > 0) {
+    if ((asset.monthlyInstallment || 0) > 0) {
       return Math.round(asset.monthlyInstallment);
     }
     const fixedPokok =
       asset.principalAmount > 0
         ? Math.round(asset.principalAmount / Math.max(1, asset.tenorMonths || 1))
         : Math.round(asset.fixedPrincipalPerMonth || 0);
-    const month1Bunga = computeMonthlyInterestForBalance({
-      remainingPrincipal: asset.principalAmount,
-      interestInputType: asset.interestInputType,
-      monthlyInterestAmount: asset.monthlyInterestAmount,
-      monthlyInterestRate: asset.monthlyInterestRate,
-      paymentMethod: asset.paymentMethod,
-      initialPrincipalBasis: asset.principalAmount,
-    });
-    if (month1Bunga > 0 || asset.interestInputType === 'PERCENT') {
-      return fixedPokok + month1Bunga;
-    }
-    if ((asset.monthlyInstallment || 0) > 0) {
-      return Math.round(asset.monthlyInstallment);
-    }
-    return fixedPokok;
+    const month1Bunga = Math.max(0, Math.round(Number(asset.monthlyInterestAmount) || 0));
+    return fixedPokok + month1Bunga;
   }
-  return computeMonthlyInterestForBalance({
-    remainingPrincipal: asset.principalAmount,
-    interestInputType: asset.interestInputType,
-    monthlyInterestAmount: asset.monthlyInterestAmount,
-    monthlyInterestRate: asset.monthlyInterestRate,
-  });
+  return Math.max(0, Math.round(Number(asset.monthlyInterestAmount) || 0));
+}
+
+function deriveMonthlyRateFromLegacyRpContract(asset: InvestmentAsset): number {
+  const P = Number(asset.principalAmount || 0);
+  const n = Math.max(1, Math.round(Number(asset.tenorMonths) || 1));
+  if (P <= 0) return 0;
+  if (asset.paymentMethod === 'FULL_BALLOON') {
+    if ((asset.monthlyInterestAmount || 0) <= 0) return 0;
+    return Math.round(((asset.monthlyInterestAmount / n / P) * 100) * 100) / 100;
+  }
+  if (asset.paymentMethod === 'ANUITAS') {
+    const pmt = Number(asset.monthlyInstallment || 0);
+    if (pmt <= P / n) {
+      return asset.monthlyInterestAmount > 0
+        ? Math.round(((asset.monthlyInterestAmount / P) * 100) * 100) / 100
+        : 0;
+    }
+    let low = 0;
+    let high = 100;
+    for (let i = 0; i < 40; i += 1) {
+      const mid = (low + high) / 2;
+      const guess = computeAnnuityMonthlyInstallment({
+        principalAmount: P,
+        monthlyInterestRate: mid,
+        tenorMonths: n,
+      });
+      if (guess < pmt) low = mid;
+      else high = mid;
+    }
+    return Math.round(((low + high) / 2) * 100) / 100;
+  }
+  return asset.monthlyInterestAmount > 0
+    ? Math.round(((asset.monthlyInterestAmount / P) * 100) * 100) / 100
+    : 0;
 }
 
 function formatInvestmentComponentShortLabel(component?: InvestmentComponentKey): string {
@@ -391,6 +419,320 @@ function resolveAssetComponentUiStatus(params: {
   };
 }
 
+function computeAutoEndDate(
+  cStart: string,
+  iStart: string,
+  n: number,
+  method: InvestmentPaymentMethod,
+  iManual: boolean
+): string {
+  const safeTenor = Math.max(1, Math.min(360, Math.round(n || 1)));
+  const defaultInstStart = addMonthsKeepingDay(cStart, 1);
+  if (
+    method === 'FULL_BALLOON' ||
+    !iManual ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(iStart) ||
+    iStart === defaultInstStart
+  ) {
+    return computeLoanEndDate(cStart, safeTenor);
+  }
+  return addMonthsKeepingDay(iStart, Math.max(0, safeTenor - 1));
+}
+
+interface InvestmentRowPendingComponent {
+  component: InvestmentComponentKey;
+  label: string;
+  isPending: boolean;
+  targetMonth?: string;
+}
+
+interface InvestmentRowCopyBadge {
+  id: string;
+  component?: InvestmentComponentKey;
+  isTunggakan: boolean;
+  statusText: string;
+}
+
+interface InvestmentRowModel {
+  asset: InvestmentAsset;
+  idx: number;
+  startISO: string;
+  endISO: string;
+  bonusRp: number;
+  bonusDateISO: string;
+  bungaPerBulanRp: number;
+  fullBalloonTotalInterest: number;
+  addendumCount: number;
+  isOverdueUnpaid: boolean;
+  overdueMonths: number;
+  isLunas: boolean;
+  pendingComponents: InvestmentRowPendingComponent[];
+  selectedMonthCopies: InvestmentRowCopyBadge[];
+}
+
+interface InvestmentTableRowProps {
+  model: InvestmentRowModel;
+  canEdit: boolean;
+  isConfirmingDelete: boolean;
+  onOpenEdit: (asset: InvestmentAsset) => void;
+  onOpenAddendum: (asset: InvestmentAsset) => void;
+  onOpenDetail: (assetId: string, tab?: 'schedule' | 'addendums' | 'history') => void;
+  onToggleMarkLunas: (asset: InvestmentAsset) => void;
+  onRequestConfirmDelete: (assetId: string) => void;
+  onCancelConfirmDelete: () => void;
+  onDeleteAsset: (assetId: string) => void;
+}
+
+const InvestmentTableRow = React.memo<InvestmentTableRowProps>(
+  ({
+    model,
+    canEdit,
+    isConfirmingDelete,
+    onOpenEdit,
+    onOpenAddendum,
+    onOpenDetail,
+    onToggleMarkLunas,
+    onRequestConfirmDelete,
+    onCancelConfirmDelete,
+    onDeleteAsset,
+  }) => {
+    const {
+      asset,
+      idx,
+      startISO,
+      endISO,
+      bonusRp,
+      bonusDateISO,
+      bungaPerBulanRp,
+      fullBalloonTotalInterest,
+      addendumCount,
+      isOverdueUnpaid,
+      overdueMonths,
+      isLunas,
+      pendingComponents,
+      selectedMonthCopies,
+    } = model;
+
+    return (
+      <tr
+        className={
+          isLunas
+            ? 'bg-emerald-50/50 hover:bg-emerald-50'
+            : isOverdueUnpaid
+            ? 'bg-red-50/35 hover:bg-red-50/60'
+            : idx % 2 === 0
+            ? 'bg-white hover:bg-sky-50/70'
+            : 'bg-sky-50/55 hover:bg-sky-100/60'
+        }
+      >
+        <td className="py-2.5 px-2.5 text-center font-mono tabular-nums text-slate-600 border-r border-slate-200/70">
+          {idx + 1}
+        </td>
+
+        <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap border-r border-slate-200/70">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span>{asset.contractNumber?.trim() || '-'}</span>
+            {isLunas && (
+              <span className="px-1.5 py-0.5 text-[10px] font-sans font-bold rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+                Lunas
+              </span>
+            )}
+            {asset.status === 'Ditunda' && (
+              <span className="px-1.5 py-0.5 text-[10px] font-sans font-bold rounded bg-amber-100 text-amber-800 border border-amber-200">
+                Ditunda
+              </span>
+            )}
+            {pendingComponents.map((pComp) => (
+              <span
+                key={`pend-${asset.id}-${pComp.component}`}
+                className="px-1.5 py-0.5 text-[10px] font-sans font-bold rounded bg-slate-200 text-slate-700 border border-slate-300"
+              >
+                {pComp.label.toUpperCase()}{' '}
+                {pComp.targetMonth
+                  ? `DIPENDING KE ${formatBossMonthFullLabel(pComp.targetMonth)}`
+                  : 'DIPENDING'}
+              </span>
+            ))}
+            {selectedMonthCopies.map((copy) => (
+              <span
+                key={`copy-badge-${copy.id}`}
+                className={`px-1.5 py-0.5 text-[10px] font-sans font-semibold rounded border ${
+                  copy.isTunggakan
+                    ? 'bg-amber-50 text-amber-800 border-amber-300'
+                    : 'bg-slate-100 text-slate-700 border-slate-300'
+                }`}
+              >
+                {formatInvestmentComponentShortLabel(copy.component)} {copy.statusText}
+              </span>
+            ))}
+          </div>
+        </td>
+
+        <td className="py-2.5 px-3 text-center font-mono tabular-nums text-slate-700 whitespace-nowrap border-r border-slate-200/70">
+          {formatDDMMMYYYYDash(startISO)}
+        </td>
+
+        <td className="py-2.5 px-3 text-center font-medium text-slate-800 whitespace-nowrap border-r border-slate-200/70">
+          {asset.tenorMonths} Bulan
+        </td>
+
+        <td className="py-2.5 px-3 text-center text-slate-700 whitespace-nowrap border-r border-slate-200/70">
+          {asset.paymentMethod === 'FULL_BALLOON'
+            ? 'Akhir Tenor'
+            : asset.dueDay
+            ? `Tanggal ${asset.dueDay}`
+            : '-'}
+        </td>
+
+        <td className="py-2.5 px-3 text-center font-mono tabular-nums whitespace-nowrap border-r border-slate-200/70">
+          <div className="inline-flex flex-col items-center">
+            <span className={isOverdueUnpaid ? 'font-bold text-red-700' : 'text-slate-700'}>
+              {formatDDMMMYYYYDash(endISO)}
+            </span>
+            {isOverdueUnpaid && overdueMonths > 0 && (
+              <span className="mt-0.5 px-1.5 py-0.5 text-[9px] font-sans font-bold rounded bg-red-600 text-white">
+                JT · +{overdueMonths} bln
+              </span>
+            )}
+          </div>
+        </td>
+
+        <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap border-r border-slate-200/70">
+          {asset.name}
+        </td>
+
+        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap border-r border-slate-200/70">
+          Rp {formatIDR(asset.principalAmount)}
+        </td>
+
+        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-blue-900 whitespace-nowrap border-r border-slate-200/70">
+          {asset.paymentMethod === 'FULL_BALLOON' ? (
+            <div className="inline-flex flex-col items-end">
+              <span>Rp {formatIDR(bungaPerBulanRp)}</span>
+              <span className="text-[10px] font-sans font-semibold text-purple-700">
+                Akumulasi Rp {formatIDR(fullBalloonTotalInterest)}
+              </span>
+            </div>
+          ) : (
+            `Rp ${formatIDR(bungaPerBulanRp)}`
+          )}
+        </td>
+
+        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-indigo-800 whitespace-nowrap border-r border-slate-200/70">
+          {bonusRp > 0 ? `Rp ${formatIDR(bonusRp)}` : '-'}
+        </td>
+
+        <td className="py-2.5 px-3 text-center font-mono tabular-nums text-slate-700 whitespace-nowrap border-r border-slate-200/70">
+          {bonusRp > 0 ? formatDDMMMYYYYDash(bonusDateISO) : '-'}
+        </td>
+
+        <td className="py-2.5 px-3 whitespace-nowrap border-r border-slate-200/70">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-slate-700 font-medium">
+              {asset.paymentMethod === 'ANUITAS'
+                ? 'Pokok + Bunga'
+                : asset.paymentMethod === 'FULL_BALLOON'
+                ? 'Bunga + Pokok di Akhir'
+                : '-'}
+            </span>
+            {addendumCount > 0 && (
+              <button
+                type="button"
+                onClick={() => onOpenDetail(asset.id, 'addendums')}
+                className="inline-flex px-1.5 py-0.5 text-[10px] font-bold rounded bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
+                title="Lihat riwayat adendum"
+              >
+                Adendum {addendumCount}x
+              </button>
+            )}
+          </div>
+        </td>
+
+        <td className="py-2 px-2.5 whitespace-nowrap">
+          <div className="flex items-center justify-center gap-1">
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => onOpenEdit(asset)}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded cursor-pointer"
+                title="Edit kontrak"
+              >
+                <Pencil className="w-3 h-3" />
+                Edit
+              </button>
+            )}
+
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => onOpenAddendum(asset)}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded cursor-pointer"
+                title="Adendum / perpanjangan kontrak"
+              >
+                <FilePlus2 className="w-3 h-3" />
+                Adendum
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => onOpenDetail(asset.id, 'schedule')}
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-blue-800 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded cursor-pointer"
+              title="Detail jadwal & riwayat adendum"
+            >
+              <Eye className="w-3 h-3" />
+              Detail
+            </button>
+
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => onToggleMarkLunas(asset)}
+                className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold border rounded cursor-pointer ${
+                  isLunas
+                    ? 'text-slate-700 bg-slate-100 border-slate-300 hover:bg-slate-200'
+                    : 'text-emerald-800 bg-emerald-50 border-emerald-200 hover:bg-emerald-100'
+                }`}
+                title={
+                  isLunas
+                    ? 'Kembalikan ke Aktif'
+                    : 'Tandai Lunas (hentikan bunga bulan berikutnya)'
+                }
+              >
+                <CheckCircle2 className="w-3 h-3" />
+                {isLunas ? 'Aktifkan' : 'Tandai Lunas'}
+              </button>
+            )}
+
+            {canEdit &&
+              (isConfirmingDelete ? (
+                <button
+                  type="button"
+                  onClick={() => onDeleteAsset(asset.id)}
+                  onMouseLeave={onCancelConfirmDelete}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
+                >
+                  Yakin Hapus?
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onRequestConfirmDelete(asset.id)}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded cursor-pointer"
+                  title="Hapus kontrak"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  Hapus
+                </button>
+              ))}
+          </div>
+        </td>
+      </tr>
+    );
+  }
+);
+InvestmentTableRow.displayName = 'InvestmentTableRow';
+
 export const InvestmentView: React.FC<InvestmentViewProps> = ({
   investments,
   bossReportMonths,
@@ -436,15 +778,18 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
 
   const [contractNumber, setContractNumber] = useState('');
   const [startDate, setStartDate] = useState(todayISO);
+  const [installmentStartDate, setInstallmentStartDate] = useState(() =>
+    addMonthsKeepingDay(todayISO, 1)
+  );
+  const [installmentStartDateManuallyEdited, setInstallmentStartDateManuallyEdited] =
+    useState(false);
   const [tenorMonths, setTenorMonths] = useState('12');
   const [dueDay, setDueDay] = useState('');
   const [endDate, setEndDate] = useState(() => computeLoanEndDate(todayISO, 12));
   const [endDateManuallyEdited, setEndDateManuallyEdited] = useState(false);
   const [name, setName] = useState('');
   const [principalAmount, setPrincipalAmount] = useState('');
-  const [interestInputType, setInterestInputType] = useState<InterestInputType>('RP');
-  const [monthlyInterestAmountStr, setMonthlyInterestAmountStr] = useState('');
-  const [monthlyInterestRateStr, setMonthlyInterestRateStr] = useState('0');
+  const [monthlyInterestRateStr, setMonthlyInterestRateStr] = useState('');
 
   const [bonusInputType, setBonusInputType] = useState<InterestInputType>('RP');
   const [bonusAmountStr, setBonusAmountStr] = useState('');
@@ -611,22 +956,197 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
     };
   }, [filteredAssets, investments, bossReportMonths, selectedMonthKey, todayISO, activeCutoffGlobalDate]);
 
+  const investmentRowModels = useMemo<InvestmentRowModel[]>(() => {
+    const monthCopies = bossReportMonths?.[selectedMonthKey]?.rescheduledIn ?? [];
+    return filteredAssets.map((asset, idx) => {
+      const startISO = getEffectiveAssetStartDate(asset);
+      const endISO = getEffectiveAssetEndDate(asset);
+      const bonusRp = getEffectiveAssetBonusAmount(asset);
+      const bonusDateISO = getEffectiveAssetBonusDate(asset);
+      const bungaPerBulanRp = getAssetTableMonthlyBunga(asset);
+      const fullBalloonTotalInterest =
+        asset.paymentMethod === 'FULL_BALLOON'
+          ? computeFullBalloonTotalInterest({
+              principalAmount: asset.principalAmount,
+              interestInputType: asset.interestInputType,
+              monthlyInterestAmount: asset.monthlyInterestAmount,
+              monthlyInterestRate: asset.monthlyInterestRate,
+              tenorMonths: asset.tenorMonths,
+            })
+          : 0;
+      const addendumCount = asset.addendums?.length ?? 0;
+      const effectiveRemainingPrincipal = getEffectiveInvestmentRemainingPrincipal(
+        asset,
+        bossReportMonths,
+        { todayISO }
+      );
+      const isOverdueUnpaid = Boolean(
+        asset.status === 'Aktif' &&
+          endISO < todayISO &&
+          effectiveRemainingPrincipal > 0
+      );
+      const overdueMonths = isOverdueUnpaid
+        ? diffCalendarMonthsOverdue(endISO, todayISO)
+        : 0;
+      const isLunas = asset.status === 'Lunas' || effectiveRemainingPrincipal === 0;
+      const pendingComponents: InvestmentRowPendingComponent[] = (
+        [
+          { component: 'principal' as const, label: 'Pokok' },
+          { component: 'interest' as const, label: 'Bunga' },
+          { component: 'lateFee' as const, label: 'Denda' },
+          { component: 'bonus' as const, label: 'Bonus' },
+        ] as const
+      )
+        .map((entry) => {
+          const st = resolveAssetComponentUiStatus({
+            asset,
+            monthKey: selectedMonthKey,
+            component: entry.component,
+            bossReportMonths,
+          });
+          return {
+            component: entry.component,
+            label: entry.label,
+            isPending: st.isPending,
+            targetMonth: st.rescheduledToMonth,
+          };
+        })
+        .filter((c) => c.isPending);
+
+      const selectedMonthCopies: InvestmentRowCopyBadge[] = monthCopies
+        .filter(
+          (c) =>
+            c.section === 'investment' &&
+            c.sourceCategory === 'investment' &&
+            c.color !== 'red' &&
+            (c.investmentAssetId === asset.id || c.sourceId.includes(asset.id))
+        )
+        .map((copy) => {
+          const copyDueStatus = computeDueTunggakanStatus({
+            dueISO: copy.dueISO,
+            originMonthKey: copy.originMonthKey,
+            isPaid: copy.color === 'green',
+          });
+          return {
+            id: copy.id,
+            component: copy.investmentComponent,
+            isTunggakan: copyDueStatus.isTunggakan,
+            statusText: copyDueStatus.statusText,
+          };
+        });
+
+      return {
+        asset,
+        idx,
+        startISO,
+        endISO,
+        bonusRp,
+        bonusDateISO,
+        bungaPerBulanRp,
+        fullBalloonTotalInterest,
+        addendumCount,
+        isOverdueUnpaid,
+        overdueMonths,
+        isLunas,
+        pendingComponents,
+        selectedMonthCopies,
+      };
+    });
+  }, [filteredAssets, bossReportMonths, selectedMonthKey, todayISO]);
+
+  const cachedProjectionRevisions = useMemo(
+    () => loadProjectionRevisions(),
+    [auditLogs, investments]
+  );
+
+  const detailAssetCalc = useMemo(() => {
+    if (!detailAsset) return null;
+    const schedule = buildInvestmentSchedule(detailAsset, {
+      todayISO,
+      cutoffDateOverride: activeCutoffGlobalDate,
+    });
+    const portfolioTotals = computeInvestmentPortfolioTotals(detailAsset, {
+      todayISO,
+      cutoffDateOverride: activeCutoffGlobalDate,
+    });
+    const effectiveRemainingPrincipal = getEffectiveInvestmentRemainingPrincipal(
+      detailAsset,
+      bossReportMonths,
+      { todayISO }
+    );
+    const paymentHistory = getInvestmentPaymentHistory(
+      detailAsset.id,
+      auditLogs,
+      cachedProjectionRevisions
+    );
+    const effectiveStart = getEffectiveAssetStartDate(detailAsset);
+    const effectiveEnd = getEffectiveAssetEndDate(detailAsset);
+    const effectiveEndMonthKey = effectiveEnd.slice(0, 7);
+    const addendumCount = detailAsset.addendums?.length ?? 0;
+    const originalSnapshot = detailAsset.originalContract;
+    const stMeta = INVESTMENT_STATUS_META[detailAsset.status];
+    const isPostMaturityUnpaid = Boolean(
+      detailAsset.status === 'Aktif' &&
+        detailAsset.paymentMethod !== 'FULL_BALLOON' &&
+        effectiveEnd < todayISO &&
+        effectiveRemainingPrincipal > 0
+    );
+    const detailMonthlyBunga = getAssetTableMonthlyBunga(detailAsset);
+    const detailRescheduledCopies = Object.entries(bossReportMonths ?? {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .flatMap(([targetMk, mData]) =>
+        (mData.rescheduledIn ?? [])
+          .filter(
+            (copy) =>
+              copy.section === 'investment' &&
+              copy.sourceCategory === 'investment' &&
+              (copy.investmentAssetId === detailAsset.id ||
+                copy.sourceId.includes(detailAsset.id))
+          )
+          .map((copy) => ({ targetMk, copy }))
+      );
+
+    return {
+      schedule,
+      portfolioTotals,
+      effectiveRemainingPrincipal,
+      paymentHistory,
+      effectiveStart,
+      effectiveEnd,
+      effectiveEndMonthKey,
+      addendumCount,
+      originalSnapshot,
+      stMeta,
+      isPostMaturityUnpaid,
+      detailMonthlyBunga,
+      detailRescheduledCopies,
+    };
+  }, [
+    detailAsset,
+    todayISO,
+    activeCutoffGlobalDate,
+    bossReportMonths,
+    auditLogs,
+    cachedProjectionRevisions,
+  ]);
+
   const openNewForm = () => {
     if (!canEdit) return;
     const initStartDate = todayISO;
+    const initInstallmentStartDate = addMonthsKeepingDay(initStartDate, 1);
     const initEndDate = computeLoanEndDate(initStartDate, 12);
     setEditingAsset(null);
     setContractNumber('');
     setStartDate(initStartDate);
+    setInstallmentStartDate(initInstallmentStartDate);
+    setInstallmentStartDateManuallyEdited(false);
     setTenorMonths('12');
     setDueDay('');
     setEndDate(initEndDate);
     setEndDateManuallyEdited(false);
     setName('');
     setPrincipalAmount('');
-    setInterestInputType('RP');
-    setMonthlyInterestAmountStr('');
-    setMonthlyInterestRateStr('0');
+    setMonthlyInterestRateStr('');
     setBonusInputType('RP');
     setBonusAmountStr('');
     setBonusRateStr('0');
@@ -643,70 +1163,85 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
     setShowForm(true);
   };
 
-  const openEditForm = (asset: InvestmentAsset) => {
-    if (!canEdit) return;
-    const effStart = getEffectiveAssetStartDate(asset);
-    const effEnd = getEffectiveAssetEndDate(asset);
-    const autoEnd = computeLoanEndDate(effStart, asset.tenorMonths);
-    const effBonusDate = getEffectiveAssetBonusDate(asset);
-    const isAnuitas = asset.paymentMethod === 'ANUITAS';
-    const initIntType: InterestInputType = isAnuitas
-      ? 'RP'
-      : asset.interestInputType === 'PERCENT'
-      ? 'PERCENT'
-      : 'RP';
-    const fixedPerMonth =
-      asset.principalAmount > 0
-        ? Math.round(asset.principalAmount / Math.max(1, asset.tenorMonths || 1))
-        : Math.round(asset.fixedPrincipalPerMonth || 0);
-    const computedMonth1Bunga =
-      asset.interestInputType === 'PERCENT'
-        ? computeMonthlyInterestForBalance({
-            remainingPrincipal: asset.principalAmount,
-            interestInputType: 'PERCENT',
-            monthlyInterestAmount: 0,
-            monthlyInterestRate: asset.monthlyInterestRate,
-          })
-        : asset.monthlyInterestAmount;
-    const initialBungaRp = isAnuitas
-      ? (asset.monthlyInstallment || 0) > 0
-        ? Math.round(asset.monthlyInstallment)
-        : fixedPerMonth + Math.round(computedMonth1Bunga || 0)
-      : computedMonth1Bunga;
+  const openEditForm = useCallback(
+    (asset: InvestmentAsset) => {
+      if (!canEdit) return;
+      const effStart = getEffectiveAssetStartDate(asset);
+      const autoInstStart = addMonthsKeepingDay(effStart, 1);
+      const effInstStart =
+        asset.paymentMethod !== 'FULL_BALLOON'
+          ? getEffectiveAssetInstallmentStartDate(asset)
+          : autoInstStart;
+      const instManual =
+        asset.paymentMethod !== 'FULL_BALLOON' && effInstStart !== autoInstStart;
+      const effEnd = getEffectiveAssetEndDate(asset);
+      const autoEnd = computeAutoEndDate(
+        effStart,
+        effInstStart,
+        asset.tenorMonths,
+        asset.paymentMethod,
+        instManual
+      );
+      const effBonusDate = getEffectiveAssetBonusDate(asset);
+      const isAnuitas = asset.paymentMethod === 'ANUITAS';
+      const isFullBalloon = asset.paymentMethod === 'FULL_BALLOON';
 
-    setEditingAsset(asset);
-    setContractNumber(asset.contractNumber ?? '');
-    setStartDate(effStart);
-    setTenorMonths(String(asset.tenorMonths));
-    setDueDay(asset.dueDay ? String(asset.dueDay) : '');
-    setEndDate(effEnd);
-    setEndDateManuallyEdited(effEnd !== autoEnd);
-    setName(asset.name);
-    setPrincipalAmount(String(asset.principalAmount));
-    setInterestInputType(initIntType);
-    setMonthlyInterestAmountStr(String(Math.round(initialBungaRp || 0)));
-    setMonthlyInterestRateStr(formatRateDisplay(asset.monthlyInterestRate ?? 0));
-    setBonusInputType(asset.bonusInputType === 'PERCENT' ? 'PERCENT' : 'RP');
-    setBonusAmountStr(String(asset.bonusAmount ?? 0));
-    setBonusRateStr(formatRateDisplay(asset.bonusRate ?? 0));
-    setBonusDate(effBonusDate);
-    setBonusDateManuallyEdited(effBonusDate !== effEnd);
-    setPaymentMethod(asset.paymentMethod === 'ANUITAS' ? 'ANUITAS' : 'BALLOON');
-    setLateFeeInputType(asset.lateFeeInputType === 'PERCENT' ? 'PERCENT' : 'RP');
-    setLateFeePerMonthAmountStr(String(asset.lateFeePerMonthAmount ?? 0));
-    setLateFeePerMonthRateStr(formatRateDisplay(asset.lateFeePerMonthRate ?? 0));
-    setStatus(asset.status);
-    setNotes(asset.notes ?? '');
-    setFormError(null);
-    setActionError(null);
-    setShowForm(true);
-  };
+      // Migrasi per tahun ke per bulan:
+      // Kontrak lama yang tersimpan dengan format % per tahun (umumnya > 3, misal 10% p.a.)
+      // otomatis ditampilkan dibagi 12 saat di-load ke form (misal 10 -> 0.83% / bln).
+      // Saat user Save, nilai di form disimpan apa adanya sebagai format % per bulan.
+      const rawSavedRate = Number(asset.monthlyInterestRate ?? 0);
+      let formMonthlyRate = 0;
+      if (rawSavedRate > 0) {
+        formMonthlyRate =
+          rawSavedRate > 3 ? Math.round((rawSavedRate / 12) * 100) / 100 : rawSavedRate;
+      } else if (asset.interestInputType === 'RP') {
+        formMonthlyRate = deriveMonthlyRateFromLegacyRpContract(asset);
+      }
+
+      setEditingAsset(asset);
+      setContractNumber(asset.contractNumber ?? '');
+      setStartDate(effStart);
+      setInstallmentStartDate(effInstStart);
+      setInstallmentStartDateManuallyEdited(instManual);
+      setTenorMonths(String(asset.tenorMonths));
+      setDueDay(asset.dueDay ? String(asset.dueDay) : '');
+      setEndDate(effEnd);
+      setEndDateManuallyEdited(effEnd !== autoEnd);
+      setName(asset.name);
+      setPrincipalAmount(String(asset.principalAmount));
+      setMonthlyInterestRateStr(formatRateDisplay(formMonthlyRate));
+      setBonusInputType(asset.bonusInputType === 'PERCENT' ? 'PERCENT' : 'RP');
+      setBonusAmountStr(String(asset.bonusAmount ?? 0));
+      setBonusRateStr(formatRateDisplay(asset.bonusRate ?? 0));
+      setBonusDate(effBonusDate);
+      setBonusDateManuallyEdited(effBonusDate !== effEnd);
+      setPaymentMethod(
+        isFullBalloon ? 'FULL_BALLOON' : isAnuitas ? 'ANUITAS' : 'BALLOON'
+      );
+      setLateFeeInputType(asset.lateFeeInputType === 'PERCENT' ? 'PERCENT' : 'RP');
+      setLateFeePerMonthAmountStr(String(asset.lateFeePerMonthAmount ?? 0));
+      setLateFeePerMonthRateStr(formatRateDisplay(asset.lateFeePerMonthRate ?? 0));
+      setStatus(asset.status);
+      setNotes(asset.notes ?? '');
+      setFormError(null);
+      setActionError(null);
+      setShowForm(true);
+    },
+    [canEdit]
+  );
 
   const handleTenorChange = (val: string) => {
     setTenorMonths(val);
     const n = Math.max(1, Math.min(360, Number(val) || 1));
     if (!endDateManuallyEdited && startDate) {
-      const nextEnd = computeLoanEndDate(startDate, n);
+      const nextEnd = computeAutoEndDate(
+        startDate,
+        installmentStartDate,
+        n,
+        paymentMethod,
+        installmentStartDateManuallyEdited
+      );
       setEndDate(nextEnd);
       if (!bonusDateManuallyEdited) {
         setBonusDate(nextEnd);
@@ -717,13 +1252,57 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
   const handleStartDateChange = (nextDate: string) => {
     setStartDate(nextDate);
     if (/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
+      const autoInstStart = addMonthsKeepingDay(nextDate, 1);
+      if (!installmentStartDateManuallyEdited) {
+        setInstallmentStartDate(autoInstStart);
+      }
+      const effectiveInstStart = installmentStartDateManuallyEdited
+        ? installmentStartDate
+        : autoInstStart;
       if (!endDateManuallyEdited) {
         const n = Math.max(1, Math.min(360, Number(tenorMonths) || 1));
-        const nextEnd = computeLoanEndDate(nextDate, n);
+        const nextEnd = computeAutoEndDate(
+          nextDate,
+          effectiveInstStart,
+          n,
+          paymentMethod,
+          installmentStartDateManuallyEdited
+        );
         setEndDate(nextEnd);
         if (!bonusDateManuallyEdited) {
           setBonusDate(nextEnd);
         }
+      }
+    }
+  };
+
+  const handleInstallmentStartDateChange = (nextInstDate: string) => {
+    setInstallmentStartDateManuallyEdited(true);
+    setInstallmentStartDate(nextInstDate);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(nextInstDate) && !endDateManuallyEdited && startDate) {
+      const n = Math.max(1, Math.min(360, Number(tenorMonths) || 1));
+      const nextEnd = computeAutoEndDate(startDate, nextInstDate, n, paymentMethod, true);
+      setEndDate(nextEnd);
+      if (!bonusDateManuallyEdited) {
+        setBonusDate(nextEnd);
+      }
+    }
+  };
+
+  const handlePaymentMethodChange = (nextMethod: InvestmentPaymentMethod) => {
+    setPaymentMethod(nextMethod);
+    if (!endDateManuallyEdited && startDate) {
+      const n = Math.max(1, Math.min(360, Number(tenorMonths) || 1));
+      const nextEnd = computeAutoEndDate(
+        startDate,
+        installmentStartDate,
+        n,
+        nextMethod,
+        installmentStartDateManuallyEdited
+      );
+      setEndDate(nextEnd);
+      if (!bonusDateManuallyEdited) {
+        setBonusDate(nextEnd);
       }
     }
   };
@@ -739,51 +1318,52 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
   const formLiveCalc = useMemo(() => {
     const P = Math.max(0, Math.round(Number(principalAmount) || 0));
     const n = Math.max(1, Math.min(360, Math.round(Number(tenorMonths) || 1)));
-    const enteredRp = Math.max(0, Math.round(Number(monthlyInterestAmountStr) || 0));
-    const effectiveIntType: InterestInputType =
-      paymentMethod === 'ANUITAS' ? 'RP' : interestInputType;
+    const rawBungaPct = roundInterestRate(Number(monthlyInterestRateStr) || 0);
+    const monthlyRate = rawBungaPct / 100;
 
-    const rawFixedPokok = P > 0 ? Math.round(P / n) : 0;
+    // Preview standar bunga per bulan = Pokok * (BungaInput / 100)
+    const monthlyInterestPreviewRp = Math.round(P * monthlyRate);
+    const simpleTotalInterestPreview = Math.round(P * monthlyRate * n);
+
+    const annuityInstallmentRp =
+      paymentMethod === 'ANUITAS'
+        ? computeAnnuityMonthlyInstallment({
+            principalAmount: P,
+            monthlyInterestRate: rawBungaPct,
+            tenorMonths: n,
+          })
+        : 0;
+
     const fixedPokok =
       paymentMethod === 'ANUITAS'
-        ? enteredRp > 0
-          ? Math.min(rawFixedPokok, enteredRp)
-          : rawFixedPokok
+        ? Math.max(0, annuityInstallmentRp - monthlyInterestPreviewRp)
         : 0;
 
-    const rawBungaRp =
-      paymentMethod === 'ANUITAS'
-        ? enteredRp > 0
-          ? Math.max(0, enteredRp - fixedPokok)
-          : 0
-        : effectiveIntType === 'RP'
-        ? enteredRp
-        : 0;
-    const rawBungaPct =
-      paymentMethod === 'ANUITAS'
-        ? 0
-        : effectiveIntType === 'PERCENT'
-        ? roundInterestRate(Number(monthlyInterestRateStr) || 0)
+    const fullBalloonTotalInterest =
+      paymentMethod === 'FULL_BALLOON'
+        ? computeFullBalloonTotalInterest({
+            principalAmount: P,
+            interestInputType: 'PERCENT',
+            monthlyInterestAmount: 0,
+            monthlyInterestRate: rawBungaPct,
+            tenorMonths: n,
+          })
         : 0;
 
     const firstMonthBungaRp =
-      paymentMethod === 'ANUITAS'
-        ? rawBungaRp
-        : computeMonthlyInterestForBalance({
-            remainingPrincipal: P,
-            interestInputType: effectiveIntType,
-            monthlyInterestAmount: rawBungaRp,
-            monthlyInterestRate: rawBungaPct,
-            paymentMethod,
-            initialPrincipalBasis: P,
-          });
+      paymentMethod === 'FULL_BALLOON' ? 0 : monthlyInterestPreviewRp;
+
+    const rawBungaRp =
+      paymentMethod === 'FULL_BALLOON'
+        ? fullBalloonTotalInterest
+        : monthlyInterestPreviewRp;
 
     const totalCicilanBulan =
       paymentMethod === 'ANUITAS'
-        ? enteredRp > 0
-          ? enteredRp
-          : fixedPokok
-        : firstMonthBungaRp;
+        ? annuityInstallmentRp
+        : paymentMethod === 'FULL_BALLOON'
+        ? 0
+        : monthlyInterestPreviewRp;
 
     const lateFeeRp =
       lateFeeInputType === 'RP'
@@ -815,9 +1395,27 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
 
     const contractMonthKey =
       normalizeToIsoDate(startDate)?.slice(0, 7) ?? defaultMonthKey;
-    const derivedStartMonthKey = addMonthsToInvestmentKey(contractMonthKey, 1);
+    const effectiveInstallmentStartDate =
+      paymentMethod !== 'FULL_BALLOON'
+        ? normalizeToIsoDate(installmentStartDate)
+        : undefined;
+    const derivedStartMonthKey = effectiveInstallmentStartDate
+      ? effectiveInstallmentStartDate.slice(0, 7)
+      : addMonthsToInvestmentKey(contractMonthKey, 1);
+    const isFreePeriodActive = Boolean(
+      paymentMethod !== 'FULL_BALLOON' &&
+        effectiveInstallmentStartDate &&
+        effectiveInstallmentStartDate.slice(0, 7) > contractMonthKey
+    );
     const effectiveEndDate =
-      normalizeToIsoDate(endDate) ?? computeLoanEndDate(startDate, n);
+      normalizeToIsoDate(endDate) ??
+      computeAutoEndDate(
+        startDate,
+        installmentStartDate,
+        n,
+        paymentMethod,
+        installmentStartDateManuallyEdited
+      );
     const effectiveBonusDate =
       normalizeToIsoDate(bonusDate) ?? effectiveEndDate;
     const parsedDueDay =
@@ -831,7 +1429,7 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
             principalAmount: P,
             paymentMethod,
             fixedPrincipalPerMonth: fixedPokok,
-            interestInputType: effectiveIntType,
+            interestInputType: 'PERCENT',
             monthlyInterestAmount: rawBungaRp,
             monthlyInterestRate: rawBungaPct,
             lateFeeInputType,
@@ -845,6 +1443,7 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
             tenorMonths: n,
             startMonthKey: derivedStartMonthKey,
             startDate,
+            installmentStartDate: effectiveInstallmentStartDate,
             endDate: effectiveEndDate,
             dueDay: parsedDueDay,
             paidMonths: [],
@@ -853,13 +1452,23 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
         )
       : [];
 
+    const simTotalPokok = schedule.reduce((s, r) => s + r.principalPaid, 0);
+    const simTotalBunga = schedule.reduce((s, r) => s + r.interestPaid, 0);
+    const simTotalPembayaran = schedule.reduce(
+      (s, r) => s + r.totalInstallmentWithLateFee,
+      0
+    );
+
     return {
       P,
       n,
       fixedPokok,
       rawBungaRp,
       rawBungaPct,
+      monthlyInterestPreviewRp,
+      simpleTotalInterestPreview,
       interestRp: firstMonthBungaRp,
+      fullBalloonTotalInterest,
       totalCicilanBulan,
       lateFeeRp,
       lateFeePct,
@@ -868,16 +1477,20 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
       bonusPct,
       effectiveBonusRp,
       effectiveBonusDate,
+      contractMonthKey,
       derivedStartMonthKey,
+      effectiveInstallmentStartDate,
+      isFreePeriodActive,
       schedule,
+      simTotalPokok,
+      simTotalBunga,
+      simTotalPembayaran,
     };
   }, [
     showForm,
     principalAmount,
     tenorMonths,
     paymentMethod,
-    interestInputType,
-    monthlyInterestAmountStr,
     monthlyInterestRateStr,
     lateFeeInputType,
     lateFeePerMonthAmountStr,
@@ -887,6 +1500,8 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
     bonusRateStr,
     bonusDate,
     startDate,
+    installmentStartDate,
+    installmentStartDateManuallyEdited,
     endDate,
     dueDay,
     defaultMonthKey,
@@ -907,8 +1522,20 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
         );
         return;
       }
+      const normalizedInstallmentStartDate =
+        paymentMethod !== 'FULL_BALLOON'
+          ? normalizeToIsoDate(installmentStartDate) ??
+            addMonthsKeepingDay(normalizedStartDate, 1)
+          : undefined;
       const rawEndCandidate =
-        endDate || computeLoanEndDate(normalizedStartDate, formLiveCalc.n);
+        endDate ||
+        computeAutoEndDate(
+          normalizedStartDate,
+          normalizedInstallmentStartDate ?? '',
+          formLiveCalc.n,
+          paymentMethod,
+          installmentStartDateManuallyEdited
+        );
       const resolvedEndDate = normalizeToIsoDate(rawEndCandidate);
       if (!resolvedEndDate) {
         setFormError(
@@ -938,8 +1565,8 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
         principalAmount: formLiveCalc.P,
         paymentMethod,
         fixedPrincipalPerMonth:
-          paymentMethod === 'BALLOON' ? 0 : formLiveCalc.fixedPokok,
-        interestInputType: paymentMethod === 'ANUITAS' ? 'RP' : interestInputType,
+          paymentMethod === 'ANUITAS' ? formLiveCalc.fixedPokok : 0,
+        interestInputType: 'PERCENT',
         monthlyInterestAmount: formLiveCalc.rawBungaRp,
         monthlyInterestRate: formLiveCalc.rawBungaPct,
         lateFeeInputType,
@@ -951,8 +1578,14 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
         bonusDate: resolvedBonusDate,
         monthlyInstallment: formLiveCalc.totalCicilanBulan,
         tenorMonths: formLiveCalc.n,
-        startMonthKey: addMonthsToInvestmentKey(normalizedStartDate.slice(0, 7), 1),
+        startMonthKey:
+          normalizedInstallmentStartDate
+            ? normalizedInstallmentStartDate.slice(0, 7)
+            : addMonthsToInvestmentKey(normalizedStartDate.slice(0, 7), 1),
         startDate: normalizedStartDate,
+        ...(normalizedInstallmentStartDate
+          ? { installmentStartDate: normalizedInstallmentStartDate }
+          : {}),
         endDate: resolvedEndDate,
         dueDay: parsedDueDay,
         paidMonths: editingAsset?.paidMonths ?? [],
@@ -972,56 +1605,75 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
     }
   };
 
-  const handleToggleMarkLunas = async (asset: InvestmentAsset) => {
-    setActionError(null);
-    const nextStatus: InvestmentStatus = asset.status === 'Lunas' ? 'Aktif' : 'Lunas';
-    try {
-      await onUpdateInvestment(asset.id, {
-        contractNumber: asset.contractNumber,
-        name: asset.name,
-        institution: asset.institution,
-        category: asset.category,
-        principalAmount: asset.principalAmount,
-        paymentMethod: asset.paymentMethod,
-        fixedPrincipalPerMonth: asset.fixedPrincipalPerMonth,
-        interestInputType: asset.interestInputType,
-        monthlyInterestAmount: asset.monthlyInterestAmount,
-        monthlyInterestRate: asset.monthlyInterestRate,
-        lateFeeInputType: asset.lateFeeInputType,
-        lateFeePerMonthAmount: asset.lateFeePerMonthAmount,
-        lateFeePerMonthRate: asset.lateFeePerMonthRate,
-        bonusInputType: asset.bonusInputType,
-        bonusAmount: asset.bonusAmount,
-        bonusRate: asset.bonusRate,
-        bonusDate: asset.bonusDate,
-        monthlyInstallment: asset.monthlyInstallment,
-        tenorMonths: asset.tenorMonths,
-        startMonthKey: asset.startMonthKey,
-        startDate: asset.startDate,
-        endDate: asset.endDate,
-        cutoffDate: asset.cutoffDate,
-        legacyLateFeeBeforeCutoff: asset.legacyLateFeeBeforeCutoff,
-        dueDay: asset.dueDay,
-        paidMonths: asset.paidMonths,
-        status: nextStatus,
-        notes: asset.notes,
-        originalContract: asset.originalContract,
-        addendums: asset.addendums,
-      });
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    }
-  };
+  const handleOpenAddendumModal = useCallback((asset: InvestmentAsset) => {
+    setAddendumTargetAsset(asset);
+  }, []);
 
-  const handleDeleteAsset = async (assetId: string) => {
-    setActionError(null);
+  const handleRequestConfirmDelete = useCallback((assetId: string) => {
+    setConfirmDeleteId(assetId);
+  }, []);
+
+  const handleCancelConfirmDelete = useCallback(() => {
     setConfirmDeleteId(null);
-    try {
-      await onDeleteInvestment(assetId);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    }
-  };
+  }, []);
+
+  const handleToggleMarkLunas = useCallback(
+    async (asset: InvestmentAsset) => {
+      setActionError(null);
+      const nextStatus: InvestmentStatus = asset.status === 'Lunas' ? 'Aktif' : 'Lunas';
+      try {
+        await onUpdateInvestment(asset.id, {
+          contractNumber: asset.contractNumber,
+          name: asset.name,
+          institution: asset.institution,
+          category: asset.category,
+          principalAmount: asset.principalAmount,
+          paymentMethod: asset.paymentMethod,
+          fixedPrincipalPerMonth: asset.fixedPrincipalPerMonth,
+          interestInputType: asset.interestInputType,
+          monthlyInterestAmount: asset.monthlyInterestAmount,
+          monthlyInterestRate: asset.monthlyInterestRate,
+          lateFeeInputType: asset.lateFeeInputType,
+          lateFeePerMonthAmount: asset.lateFeePerMonthAmount,
+          lateFeePerMonthRate: asset.lateFeePerMonthRate,
+          bonusInputType: asset.bonusInputType,
+          bonusAmount: asset.bonusAmount,
+          bonusRate: asset.bonusRate,
+          bonusDate: asset.bonusDate,
+          monthlyInstallment: asset.monthlyInstallment,
+          tenorMonths: asset.tenorMonths,
+          startMonthKey: asset.startMonthKey,
+          startDate: asset.startDate,
+          installmentStartDate: asset.installmentStartDate,
+          endDate: asset.endDate,
+          cutoffDate: asset.cutoffDate,
+          legacyLateFeeBeforeCutoff: asset.legacyLateFeeBeforeCutoff,
+          dueDay: asset.dueDay,
+          paidMonths: asset.paidMonths,
+          status: nextStatus,
+          notes: asset.notes,
+          originalContract: asset.originalContract,
+          addendums: asset.addendums,
+        });
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [onUpdateInvestment]
+  );
+
+  const handleDeleteAsset = useCallback(
+    async (assetId: string) => {
+      setActionError(null);
+      setConfirmDeleteId(null);
+      try {
+        await onDeleteInvestment(assetId);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [onDeleteInvestment]
+  );
 
   const handleToggleInstallmentPaid = async (
     assetId: string,
@@ -1142,13 +1794,13 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
     }
   };
 
-  const openDetailModal = (
-    assetId: string,
-    tab: 'schedule' | 'addendums' | 'history' = 'schedule'
-  ) => {
-    setDetailAssetId(assetId);
-    setDetailTab(tab);
-  };
+  const openDetailModal = useCallback(
+    (assetId: string, tab: 'schedule' | 'addendums' | 'history' = 'schedule') => {
+      setDetailAssetId(assetId);
+      setDetailTab(tab);
+    },
+    []
+  );
 
   const openImportCsvModal = () => {
     setImportSuccessMessage('');
@@ -1444,6 +2096,61 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
             </div>
 
             <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Tgl Angsuran Dimulai
+                </label>
+                {paymentMethod !== 'FULL_BALLOON' &&
+                  installmentStartDateManuallyEdited && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInstallmentStartDateManuallyEdited(false);
+                        const nextInst = addMonthsKeepingDay(startDate, 1);
+                        setInstallmentStartDate(nextInst);
+                        if (!endDateManuallyEdited && startDate) {
+                          const nextEnd = computeLoanEndDate(startDate, formLiveCalc.n);
+                          setEndDate(nextEnd);
+                          if (!bonusDateManuallyEdited) {
+                            setBonusDate(nextEnd);
+                          }
+                        }
+                      }}
+                      className="text-[11px] font-semibold text-blue-700 hover:underline cursor-pointer"
+                    >
+                      Auto (+1 bln)
+                    </button>
+                  )}
+              </div>
+              <input
+                type="date"
+                disabled={paymentMethod === 'FULL_BALLOON'}
+                value={
+                  paymentMethod === 'FULL_BALLOON'
+                    ? endDate
+                    : installmentStartDate
+                }
+                onChange={(e) => handleInstallmentStartDateChange(e.target.value)}
+                className={`w-full px-3 py-2 text-sm border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-800 ${
+                  paymentMethod === 'FULL_BALLOON'
+                    ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                    : 'bg-white border-slate-300'
+                }`}
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                {paymentMethod === 'FULL_BALLOON'
+                  ? 'Diabaikan untuk skema Bunga + Pokok di Akhir (bayar 1x di Tgl JT).'
+                  : formLiveCalc.isFreePeriodActive &&
+                    formLiveCalc.derivedStartMonthKey >
+                      addMonthsToInvestmentKey(formLiveCalc.contractMonthKey, 1)
+                  ? `Free Period s/d ${formatBossMonthShortLabel(
+                      addMonthsToInvestmentKey(formLiveCalc.derivedStartMonthKey, -1)
+                    )} (Bunga Rp 0, Cicilan Rp 0).`
+                  : 'Periode sebelum tanggal ini = FREE (Bunga 0, Cicilan 0).'}
+              </p>
+            </div>
+
+            <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Periode (Bulan) *
               </label>
@@ -1466,10 +2173,19 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
                 type="number"
                 min={1}
                 max={31}
-                value={dueDay}
+                disabled={paymentMethod === 'FULL_BALLOON'}
+                value={paymentMethod === 'FULL_BALLOON' ? '' : dueDay}
                 onChange={(e) => setDueDay(e.target.value)}
-                placeholder="Kosongkan jika tidak ada"
-                className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-800"
+                placeholder={
+                  paymentMethod === 'FULL_BALLOON'
+                    ? 'Dibayar saat Jatuh Tempo'
+                    : 'Kosongkan jika tidak ada'
+                }
+                className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-800 ${
+                  paymentMethod === 'FULL_BALLOON'
+                    ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                    : 'bg-white border-slate-300'
+                }`}
               />
             </div>
 
@@ -1483,7 +2199,13 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
                     type="button"
                     onClick={() => {
                       setEndDateManuallyEdited(false);
-                      const nextEnd = computeLoanEndDate(startDate, formLiveCalc.n);
+                      const nextEnd = computeAutoEndDate(
+                        startDate,
+                        installmentStartDate,
+                        formLiveCalc.n,
+                        paymentMethod,
+                        installmentStartDateManuallyEdited
+                      );
                       setEndDate(nextEnd);
                       if (!bonusDateManuallyEdited) {
                         setBonusDate(nextEnd);
@@ -1525,86 +2247,38 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
             <div>
               <div className="flex items-center justify-between gap-2 mb-1">
                 <label className="block text-xs font-semibold text-slate-700">
-                  {paymentMethod === 'ANUITAS'
-                    ? 'Angsuran (Rp) *'
-                    : interestInputType === 'PERCENT'
-                    ? 'Bunga Per Bulan (%) *'
-                    : 'Bunga Per Bulan (Rp) *'}
+                  Bunga per Bulan (% / bln) *
                 </label>
-                {paymentMethod === 'BALLOON' && (
-                  <div className="inline-flex rounded-md border border-slate-300 bg-slate-100 p-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setInterestInputType('RP')}
-                      className={`px-2.5 py-0.5 text-[11px] font-bold rounded cursor-pointer transition-colors ${
-                        interestInputType === 'RP'
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      Rp
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setInterestInputType('PERCENT')}
-                      className={`px-2.5 py-0.5 text-[11px] font-bold rounded cursor-pointer transition-colors ${
-                        interestInputType === 'PERCENT'
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      %
-                    </button>
-                  </div>
-                )}
               </div>
-              {paymentMethod === 'ANUITAS' || interestInputType === 'RP' ? (
-                <div className="relative">
-                  <span className="text-xs font-mono text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none">
-                    Rp
-                  </span>
-                  <RupiahInput
-                    required
-                    value={monthlyInterestAmountStr}
-                    onValueChange={setMonthlyInterestAmountStr}
-                    placeholder={
-                      paymentMethod === 'ANUITAS'
-                        ? 'Contoh: 62.000.000'
-                        : 'Contoh: 3.000.000'
-                    }
-                    className="w-full pl-9 pr-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-800"
-                  />
-                </div>
-              ) : (
-                <div className="relative">
-                  <input
-                    type="number"
-                    required
-                    min={0}
-                    max={100}
-                    step="any"
-                    value={monthlyInterestRateStr}
-                    onChange={(e) => setMonthlyInterestRateStr(e.target.value)}
-                    placeholder="Contoh: 2.5"
-                    className="w-full pl-3 pr-20 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-800"
-                  />
-                  <span className="text-xs font-mono text-slate-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none">
-                    % / bln
-                  </span>
-                </div>
-              )}
+              <div className="relative">
+                <input
+                  type="number"
+                  required
+                  min={0}
+                  max={100}
+                  step="any"
+                  value={monthlyInterestRateStr}
+                  onChange={(e) => setMonthlyInterestRateStr(e.target.value)}
+                  placeholder="Contoh: 1"
+                  className="w-full pl-3 pr-20 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-800"
+                />
+                <span className="text-xs font-mono text-slate-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none">
+                  % / bln
+                </span>
+              </div>
               <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
-                {paymentMethod === 'ANUITAS'
-                  ? formLiveCalc.P > 0 || Number(monthlyInterestAmountStr) > 0
-                    ? `Total Angsuran/bln (Pokok Rp ${formatIDR(
-                        formLiveCalc.fixedPokok
-                      )} + Bunga Rp ${formatIDR(formLiveCalc.interestRp)})`
-                    : 'Total Angsuran/bln (Pokok Rp 41.666.667 + Bunga Rp 20.333.333)'
-                  : interestInputType === 'PERCENT'
-                  ? `Bunga per bulan saja, Pokok dibayar di akhir (Rp ${formatIDR(
-                      formLiveCalc.interestRp
-                    )}/bln)`
-                  : 'Bunga per bulan saja, Pokok dibayar di akhir'}
+                Bunga per bulan: Rp {formatIDR(formLiveCalc.monthlyInterestPreviewRp)}, Total Bunga: Rp{' '}
+                {formatIDR(
+                  paymentMethod === 'ANUITAS'
+                    ? formLiveCalc.simTotalBunga
+                    : formLiveCalc.simpleTotalInterestPreview
+                )}
+                {paymentMethod === 'ANUITAS' &&
+                  ` · Cicilan Tetap: Rp ${formatIDR(formLiveCalc.totalCicilanBulan)}/bln`}
+                {paymentMethod === 'FULL_BALLOON' &&
+                  ` · Bayar Akhir: Rp ${formatIDR(
+                    formLiveCalc.P + formLiveCalc.fullBalloonTotalInterest
+                  )}`}
               </p>
             </div>
           </div>
@@ -1615,14 +2289,15 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
               <label className="block text-xs font-semibold text-slate-700 mb-2">
                 Keterangan / Metode Pembayaran *
               </label>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {[...INVESTMENT_PAYMENT_METHODS].reverse().map((opt) => {
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {(['BALLOON', 'ANUITAS', 'FULL_BALLOON'] as const).map((methodKey) => {
+                  const opt = INVESTMENT_PAYMENT_METHODS.find((m) => m.value === methodKey)!;
                   const selected = paymentMethod === opt.value;
                   return (
                     <button
                       key={opt.value}
                       type="button"
-                      onClick={() => setPaymentMethod(opt.value)}
+                      onClick={() => handlePaymentMethodChange(opt.value)}
                       className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${
                         selected
                           ? 'bg-white border-blue-800 ring-1 ring-blue-800 shadow-xs'
@@ -1854,21 +2529,73 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
 
           {/* Simulasi Breakdown Preview */}
           {formLiveCalc.schedule.length > 0 && formLiveCalc.P > 0 && (
-            <div className="border border-slate-200 rounded-xl overflow-hidden">
-              <div className="bg-slate-100 px-4 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200">
+            <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+              <div className="bg-slate-100 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200">
                 <span className="text-xs font-bold text-slate-800">
-                  Simulasi Jadwal Cicilan ({formLiveCalc.schedule.length} baris · Mulai 1 bulan setelah Tgl Kontrak)
+                  Simulasi Jadwal Cicilan ({formLiveCalc.schedule.length} baris ·{' '}
+                  {paymentMethod === 'FULL_BALLOON'
+                    ? 'Bayar 1x di Akhir Tenor (Tgl Jatuh Tempo)'
+                    : `Mulai ${formatBossMonthShortLabel(
+                        formLiveCalc.derivedStartMonthKey
+                      )}`}
+                  )
                 </span>
                 <span className="text-[11px] font-mono tabular-nums text-slate-600">
-                  Total Pokok: Rp{' '}
-                  {formatIDR(formLiveCalc.schedule.reduce((s, r) => s + r.principalPaid, 0))} ·
-                  Total Bunga: Rp{' '}
-                  {formatIDR(formLiveCalc.schedule.reduce((s, r) => s + r.interestPaid, 0))}
                   {formLiveCalc.effectiveBonusRp > 0 &&
-                    ` · Bonus: Rp ${formatIDR(formLiveCalc.effectiveBonusRp)}`}
+                    `Bonus: Rp ${formatIDR(formLiveCalc.effectiveBonusRp)}`}
                 </span>
               </div>
-              <div className="overflow-x-auto max-h-52 overflow-y-auto">
+
+              {/* Card Ringkasan Atas Simulasi */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 bg-slate-50/70 border-b border-slate-200">
+                <div className="bg-white border border-slate-200 rounded-lg px-3.5 py-2.5">
+                  <div className="text-[11px] font-semibold text-slate-500">Total Pokok</div>
+                  <div className="text-sm font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                    Rp {formatIDR(formLiveCalc.simTotalPokok)}
+                  </div>
+                </div>
+                <div className="bg-white border border-blue-200 rounded-lg px-3.5 py-2.5">
+                  <div className="text-[11px] font-semibold text-blue-700">Total Bunga</div>
+                  <div className="text-sm font-bold font-mono tabular-nums text-blue-900 mt-0.5">
+                    Rp {formatIDR(formLiveCalc.simTotalBunga)}
+                  </div>
+                  {paymentMethod === 'FULL_BALLOON' && (
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      Akumulasi simple interest (dibayar di akhir)
+                    </div>
+                  )}
+                </div>
+                <div className="bg-white border border-emerald-200 rounded-lg px-3.5 py-2.5">
+                  <div className="text-[11px] font-semibold text-emerald-700">
+                    Total Pembayaran
+                  </div>
+                  <div className="text-sm font-bold font-mono tabular-nums text-emerald-900 mt-0.5">
+                    Rp {formatIDR(formLiveCalc.simTotalPembayaran)}
+                  </div>
+                  {paymentMethod === 'FULL_BALLOON' && (
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      Pelunasan akhir di {formatDDMMMYYYYDash(endDate)}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {paymentMethod !== 'FULL_BALLOON' &&
+                formLiveCalc.derivedStartMonthKey >
+                  addMonthsToInvestmentKey(formLiveCalc.contractMonthKey, 1) && (
+                  <div className="px-4 py-2 bg-emerald-50/80 border-b border-emerald-200 text-[11px] text-emerald-900 font-medium">
+                    Free Period (Grace Period):{' '}
+                    <strong>{formatDDMMMYYYYDash(startDate)}</strong> s/d sebelum{' '}
+                    <strong>
+                      {formatDDMMMYYYYDash(
+                        formLiveCalc.effectiveInstallmentStartDate ?? startDate
+                      )}
+                    </strong>{' '}
+                    = <strong>FREE</strong> (Bunga Rp 0, Cicilan Rp 0, tanpa akumulasi bunga).
+                  </div>
+                )}
+
+              <div className="overflow-x-auto max-h-56 overflow-y-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
                     <tr>
@@ -1910,6 +2637,10 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
                           {row.isLate ? (
                             <span className="text-red-700 font-bold">
                               Rp {formatIDR(row.lateFeeAmount)}
+                            </span>
+                          ) : row.isAccumulatedInterestRow ? (
+                            <span className="inline-flex px-2 py-0.5 text-[10px] font-sans font-semibold rounded bg-purple-50 text-purple-800 border border-purple-200">
+                              Akumulasi
                             </span>
                           ) : (
                             <span className="text-slate-900">
@@ -2016,7 +2747,7 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
       </div>
 
       {/* TABEL LIST INVESTMENT (13 Kolom Persis Spreadsheet Jadwal Pembayaran Bunga Investor) */}
-      {isLoading ? (
+      {isLoading && investments.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
           <div className="h-10 bg-slate-100 rounded animate-pulse" />
           <div className="h-12 bg-slate-50 rounded animate-pulse" />
@@ -2104,277 +2835,21 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {filteredAssets.map((asset, idx) => {
-                  const startISO = getEffectiveAssetStartDate(asset);
-                  const endISO = getEffectiveAssetEndDate(asset);
-                  const bonusRp = getEffectiveAssetBonusAmount(asset);
-                  const bonusDateISO = getEffectiveAssetBonusDate(asset);
-                  const bungaPerBulanRp = getAssetTableMonthlyBunga(asset);
-                  const addendumCount = asset.addendums?.length ?? 0;
-                  const effectiveRemainingPrincipal = getEffectiveInvestmentRemainingPrincipal(
-                    asset,
-                    bossReportMonths,
-                    { todayISO }
-                  );
-                  const isOverdueUnpaid = Boolean(
-                    asset.status === 'Aktif' &&
-                      endISO < todayISO &&
-                      effectiveRemainingPrincipal > 0
-                  );
-                  const overdueMonths = isOverdueUnpaid
-                    ? diffCalendarMonthsOverdue(endISO, todayISO)
-                    : 0;
-                  const isLunas = asset.status === 'Lunas' || effectiveRemainingPrincipal === 0;
-                  const componentStatuses: Array<{
-                    component: InvestmentComponentKey;
-                    label: string;
-                    isPending: boolean;
-                    targetMonth?: string;
-                  }> = (
-                    [
-                      { component: 'principal' as const, label: 'Pokok' },
-                      { component: 'interest' as const, label: 'Bunga' },
-                      { component: 'lateFee' as const, label: 'Denda' },
-                      { component: 'bonus' as const, label: 'Bonus' },
-                    ] as const
-                  ).map((entry) => {
-                    const st = resolveAssetComponentUiStatus({
-                      asset,
-                      monthKey: selectedMonthKey,
-                      component: entry.component,
-                      bossReportMonths,
-                    });
-                    return {
-                      component: entry.component,
-                      label: entry.label,
-                      isPending: st.isPending,
-                      targetMonth: st.rescheduledToMonth,
-                    };
-                  });
-                  const pendingComponents = componentStatuses.filter((c) => c.isPending);
-                  const selectedMonthCopies = (bossReportMonths?.[selectedMonthKey]?.rescheduledIn ?? []).filter(
-                    (c) =>
-                      c.section === 'investment' &&
-                      c.sourceCategory === 'investment' &&
-                      c.color !== 'red' &&
-                      (c.investmentAssetId === asset.id || c.sourceId.includes(asset.id))
-                  );
-
-                  return (
-                    <tr
-                      key={asset.id}
-                      className={
-                        isLunas
-                          ? 'bg-emerald-50/50 hover:bg-emerald-50'
-                          : isOverdueUnpaid
-                          ? 'bg-red-50/35 hover:bg-red-50/60'
-                          : idx % 2 === 0
-                          ? 'bg-white hover:bg-sky-50/70'
-                          : 'bg-sky-50/55 hover:bg-sky-100/60'
-                      }
-                    >
-                      <td className="py-2.5 px-2.5 text-center font-mono tabular-nums text-slate-600 border-r border-slate-200/70">
-                        {idx + 1}
-                      </td>
-
-                      <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap border-r border-slate-200/70">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span>{asset.contractNumber?.trim() || '-'}</span>
-                          {isLunas && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-sans font-bold rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
-                              Lunas
-                            </span>
-                          )}
-                          {asset.status === 'Ditunda' && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-sans font-bold rounded bg-amber-100 text-amber-800 border border-amber-200">
-                              Ditunda
-                            </span>
-                          )}
-                          {pendingComponents.map((pComp) => (
-                            <span
-                              key={`pend-${asset.id}-${pComp.component}`}
-                              className="px-1.5 py-0.5 text-[10px] font-sans font-bold rounded bg-slate-200 text-slate-700 border border-slate-300"
-                            >
-                              {pComp.label.toUpperCase()}{' '}
-                              {pComp.targetMonth
-                                ? `DIPENDING KE ${formatBossMonthFullLabel(pComp.targetMonth)}`
-                                : 'DIPENDING'}
-                            </span>
-                          ))}
-                          {selectedMonthCopies.map((copy) => {
-                            const copyDueStatus = computeDueTunggakanStatus({
-                              dueISO: copy.dueISO,
-                              originMonthKey: copy.originMonthKey,
-                              isPaid: copy.color === 'green',
-                            });
-                            return (
-                              <span
-                                key={`copy-badge-${copy.id}`}
-                                className={`px-1.5 py-0.5 text-[10px] font-sans font-semibold rounded border ${
-                                  copyDueStatus.isTunggakan
-                                    ? 'bg-amber-50 text-amber-800 border-amber-300'
-                                    : 'bg-slate-100 text-slate-700 border-slate-300'
-                                }`}
-                              >
-                                {formatInvestmentComponentShortLabel(copy.investmentComponent)}{' '}
-                                {copyDueStatus.statusText}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      </td>
-
-                      <td className="py-2.5 px-3 text-center font-mono tabular-nums text-slate-700 whitespace-nowrap border-r border-slate-200/70">
-                        {formatDDMMMYYYYDash(startISO)}
-                      </td>
-
-                      <td className="py-2.5 px-3 text-center font-medium text-slate-800 whitespace-nowrap border-r border-slate-200/70">
-                        {asset.tenorMonths} Bulan
-                      </td>
-
-                      <td className="py-2.5 px-3 text-center text-slate-700 whitespace-nowrap border-r border-slate-200/70">
-                        {asset.dueDay ? `Tanggal ${asset.dueDay}` : '-'}
-                      </td>
-
-                      <td className="py-2.5 px-3 text-center font-mono tabular-nums whitespace-nowrap border-r border-slate-200/70">
-                        <div className="inline-flex flex-col items-center">
-                          <span
-                            className={
-                              isOverdueUnpaid
-                                ? 'font-bold text-red-700'
-                                : 'text-slate-700'
-                            }
-                          >
-                            {formatDDMMMYYYYDash(endISO)}
-                          </span>
-                          {isOverdueUnpaid && overdueMonths > 0 && (
-                            <span className="mt-0.5 px-1.5 py-0.5 text-[9px] font-sans font-bold rounded bg-red-600 text-white">
-                              JT · +{overdueMonths} bln
-                            </span>
-                          )}
-                        </div>
-                      </td>
-
-                      <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap border-r border-slate-200/70">
-                        {asset.name}
-                      </td>
-
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap border-r border-slate-200/70">
-                        Rp {formatIDR(asset.principalAmount)}
-                      </td>
-
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-blue-900 whitespace-nowrap border-r border-slate-200/70">
-                        Rp {formatIDR(bungaPerBulanRp)}
-                      </td>
-
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-indigo-800 whitespace-nowrap border-r border-slate-200/70">
-                        {bonusRp > 0 ? `Rp ${formatIDR(bonusRp)}` : '-'}
-                      </td>
-
-                      <td className="py-2.5 px-3 text-center font-mono tabular-nums text-slate-700 whitespace-nowrap border-r border-slate-200/70">
-                        {bonusRp > 0 ? formatDDMMMYYYYDash(bonusDateISO) : '-'}
-                      </td>
-
-                      <td className="py-2.5 px-3 whitespace-nowrap border-r border-slate-200/70">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-slate-700 font-medium">
-                            {asset.paymentMethod === 'ANUITAS' ? 'Pokok + Bunga' : '-'}
-                          </span>
-                          {addendumCount > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => openDetailModal(asset.id, 'addendums')}
-                              className="inline-flex px-1.5 py-0.5 text-[10px] font-bold rounded bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
-                              title="Lihat riwayat adendum"
-                            >
-                              Adendum {addendumCount}x
-                            </button>
-                          )}
-                        </div>
-                      </td>
-
-                      <td className="py-2 px-2.5 whitespace-nowrap">
-                        <div className="flex items-center justify-center gap-1">
-                          {canEdit && (
-                            <button
-                              type="button"
-                              onClick={() => openEditForm(asset)}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded cursor-pointer"
-                              title="Edit kontrak"
-                            >
-                              <Pencil className="w-3 h-3" />
-                              Edit
-                            </button>
-                          )}
-
-                          {canEdit && (
-                            <button
-                              type="button"
-                              onClick={() => setAddendumTargetAsset(asset)}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded cursor-pointer"
-                              title="Adendum / perpanjangan kontrak"
-                            >
-                              <FilePlus2 className="w-3 h-3" />
-                              Adendum
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={() => openDetailModal(asset.id, 'schedule')}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-blue-800 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded cursor-pointer"
-                            title="Detail jadwal & riwayat adendum"
-                          >
-                            <Eye className="w-3 h-3" />
-                            Detail
-                          </button>
-
-                          {canEdit && (
-                            <button
-                              type="button"
-                              onClick={() => void handleToggleMarkLunas(asset)}
-                              className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold border rounded cursor-pointer ${
-                                isLunas
-                                  ? 'text-slate-700 bg-slate-100 border-slate-300 hover:bg-slate-200'
-                                  : 'text-emerald-800 bg-emerald-50 border-emerald-200 hover:bg-emerald-100'
-                              }`}
-                              title={
-                                isLunas
-                                  ? 'Kembalikan ke Aktif'
-                                  : 'Tandai Lunas (hentikan bunga bulan berikutnya)'
-                              }
-                            >
-                              <CheckCircle2 className="w-3 h-3" />
-                              {isLunas ? 'Aktifkan' : 'Tandai Lunas'}
-                            </button>
-                          )}
-
-                          {canEdit &&
-                            (confirmDeleteId === asset.id ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleDeleteAsset(asset.id)}
-                                onMouseLeave={() => setConfirmDeleteId(null)}
-                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
-                              >
-                                Yakin Hapus?
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(asset.id)}
-                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded cursor-pointer"
-                                title="Hapus kontrak"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                                Hapus
-                              </button>
-                            ))}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {investmentRowModels.map((model) => (
+                  <InvestmentTableRow
+                    key={model.asset.id}
+                    model={model}
+                    canEdit={canEdit}
+                    isConfirmingDelete={confirmDeleteId === model.asset.id}
+                    onOpenEdit={openEditForm}
+                    onOpenAddendum={handleOpenAddendumModal}
+                    onOpenDetail={openDetailModal}
+                    onToggleMarkLunas={handleToggleMarkLunas}
+                    onRequestConfirmDelete={handleRequestConfirmDelete}
+                    onCancelConfirmDelete={handleCancelConfirmDelete}
+                    onDeleteAsset={handleDeleteAsset}
+                  />
+                ))}
               </tbody>
               <tfoot>
                 <tr className="bg-blue-900 text-white font-bold border-t-2 border-blue-950">
@@ -2428,36 +2903,22 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
       )}
 
       {/* Modal Detail Kontrak (Tabs: Jadwal Pembayaran & Breakdown | Riwayat Adendum | Riwayat Pembayaran) */}
-      {detailAsset && (() => {
-        const schedule = buildInvestmentSchedule(detailAsset, {
-          todayISO,
-          cutoffDateOverride: activeCutoffGlobalDate,
-        });
-        const portfolioTotals = computeInvestmentPortfolioTotals(detailAsset, {
-          todayISO,
-          cutoffDateOverride: activeCutoffGlobalDate,
-        });
-        const effectiveRemainingPrincipal = getEffectiveInvestmentRemainingPrincipal(
-          detailAsset,
-          bossReportMonths,
-          { todayISO }
-        );
-        const paymentHistory = getInvestmentPaymentHistory(
-          detailAsset.id,
-          auditLogs,
-          loadProjectionRevisions()
-        );
-        const effectiveStart = getEffectiveAssetStartDate(detailAsset);
-        const effectiveEnd = getEffectiveAssetEndDate(detailAsset);
-        const effectiveEndMonthKey = effectiveEnd.slice(0, 7);
-        const addendumCount = detailAsset.addendums?.length ?? 0;
-        const originalSnapshot = detailAsset.originalContract;
-        const stMeta = INVESTMENT_STATUS_META[detailAsset.status];
-        const isPostMaturityUnpaid = Boolean(
-          detailAsset.status === 'Aktif' &&
-            effectiveEnd < todayISO &&
-            effectiveRemainingPrincipal > 0
-        );
+      {detailAsset && detailAssetCalc && (() => {
+        const {
+          schedule,
+          portfolioTotals,
+          effectiveRemainingPrincipal,
+          paymentHistory,
+          effectiveStart,
+          effectiveEnd,
+          effectiveEndMonthKey,
+          addendumCount,
+          originalSnapshot,
+          stMeta,
+          isPostMaturityUnpaid,
+          detailMonthlyBunga,
+          detailRescheduledCopies,
+        } = detailAssetCalc;
 
         return (
           <div
@@ -2485,7 +2946,7 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
                   <p className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
                     Nilai Pinjaman: Rp {formatIDR(detailAsset.principalAmount)} · Sisa Pokok: Rp{' '}
                     {formatIDR(effectiveRemainingPrincipal)} · Bunga/Bln: Rp{' '}
-                    {formatIDR(getAssetTableMonthlyBunga(detailAsset))} · Tgl Kontrak:{' '}
+                    {formatIDR(detailMonthlyBunga)} · Tgl Kontrak:{' '}
                     {formatDDMMMYYYYDash(effectiveStart)} · Tgl Jatuh Tempo:{' '}
                     {formatDDMMMYYYYDash(effectiveEnd)} ({detailAsset.tenorMonths} Bulan)
                   </p>
@@ -2570,26 +3031,62 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
               {/* Modal Body */}
               <div className="p-5 overflow-y-auto flex-1 space-y-4">
                 {detailTab === 'schedule' ? (
-                  <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-                    <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="font-bold text-slate-800">
-                        Rincian Jadwal ({schedule.length} baris)
-                      </span>
-                      <span className="font-mono tabular-nums text-slate-600">
-                        Terbayar: Pokok Rp {formatIDR(portfolioTotals.paidPrincipal)} · Bunga Rp{' '}
-                        {formatIDR(portfolioTotals.paidInterest)}
-                        {portfolioTotals.totalLateFeesAccrued > 0 && (
-                          <span className="text-red-700 font-semibold ml-1">
-                            · Denda Rp {formatIDR(portfolioTotals.totalLateFeesAccrued)}
-                          </span>
-                        )}
-                        {portfolioTotals.totalBonusPayable > 0 && (
-                          <span className="text-indigo-700 font-semibold ml-1">
-                            · Bonus Rp {formatIDR(portfolioTotals.totalBonusPayable)}
-                          </span>
-                        )}
-                      </span>
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <div className="bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5">
+                        <div className="text-[11px] font-semibold text-slate-500">
+                          Nilai Pokok
+                        </div>
+                        <div className="text-sm font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                          Rp {formatIDR(detailAsset.principalAmount)}
+                        </div>
+                      </div>
+                      <div className="bg-blue-50/70 border border-blue-200 rounded-lg px-3.5 py-2.5">
+                        <div className="text-[11px] font-semibold text-blue-800">
+                          Total Bunga
+                        </div>
+                        <div className="text-sm font-bold font-mono tabular-nums text-blue-900 mt-0.5">
+                          Rp {formatIDR(portfolioTotals.totalInterestFullTenor)}
+                        </div>
+                      </div>
+                      <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg px-3.5 py-2.5">
+                        <div className="text-[11px] font-semibold text-emerald-800">
+                          Total Pembayaran
+                        </div>
+                        <div className="text-sm font-bold font-mono tabular-nums text-emerald-900 mt-0.5">
+                          Rp {formatIDR(portfolioTotals.totalPayableFullTenor)}
+                        </div>
+                      </div>
+                      <div className="bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5">
+                        <div className="text-[11px] font-semibold text-slate-500">
+                          Sisa Pokok
+                        </div>
+                        <div className="text-sm font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                          Rp {formatIDR(effectiveRemainingPrincipal)}
+                        </div>
+                      </div>
                     </div>
+
+                    <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                      <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-bold text-slate-800">
+                          Rincian Jadwal ({schedule.length} baris)
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-600">
+                          Terbayar: Pokok Rp {formatIDR(portfolioTotals.paidPrincipal)} · Bunga Rp{' '}
+                          {formatIDR(portfolioTotals.paidInterest)}
+                          {portfolioTotals.totalLateFeesAccrued > 0 && (
+                            <span className="text-red-700 font-semibold ml-1">
+                              · Denda Rp {formatIDR(portfolioTotals.totalLateFeesAccrued)}
+                            </span>
+                          )}
+                          {portfolioTotals.totalBonusPayable > 0 && (
+                            <span className="text-indigo-700 font-semibold ml-1">
+                              · Bonus Rp {formatIDR(portfolioTotals.totalBonusPayable)}
+                            </span>
+                          )}
+                        </span>
+                      </div>
                     <div className="overflow-x-auto">
                       <table className="w-full text-left border-collapse text-xs">
                         <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
@@ -2849,6 +3346,10 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
                                         {formatIDR(row.monthlyLateFee)} · Bunga Rp 0
                                       </div>
                                     </div>
+                                  ) : row.isAccumulatedInterestRow ? (
+                                    <span className="inline-flex px-2 py-0.5 text-[10px] font-sans font-semibold rounded bg-purple-50 text-purple-800 border border-purple-200">
+                                      Akumulasi
+                                    </span>
                                   ) : (
                                     <div className="inline-flex items-center gap-1">
                                       <span className="text-slate-900 font-medium">
@@ -3216,25 +3717,14 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
                                 </tr>
                               );
                             })()}
-                          {Object.entries(bossReportMonths ?? {})
-                            .sort(([a], [b]) => a.localeCompare(b))
-                            .flatMap(([targetMk, mData]) =>
-                              (mData.rescheduledIn ?? [])
-                                .filter(
-                                  (copy) =>
-                                    copy.section === 'investment' &&
-                                    copy.sourceCategory === 'investment' &&
-                                    (copy.investmentAssetId === detailAsset.id ||
-                                      copy.sourceId.includes(detailAsset.id))
-                                )
-                                .map((copy) => {
-                                  const isCopyPending = copy.color === 'red';
-                                  const copyBusyKey = `copy:${targetMk}:${copy.id}`;
-                                  const copyDueStatus = computeDueTunggakanStatus({
-                                    dueISO: copy.dueISO,
-                                    originMonthKey: copy.originMonthKey,
-                                    isPaid: copy.color === 'green',
-                                  });
+                          {detailRescheduledCopies.map(({ targetMk, copy }) => {
+                            const isCopyPending = copy.color === 'red';
+                            const copyBusyKey = `copy:${targetMk}:${copy.id}`;
+                            const copyDueStatus = computeDueTunggakanStatus({
+                              dueISO: copy.dueISO,
+                              originMonthKey: copy.originMonthKey,
+                              isPaid: copy.color === 'green',
+                            });
                                   return (
                                     <tr
                                       key={`copy-${targetMk}-${copy.id}`}
@@ -3357,11 +3847,11 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
                                       </td>
                                     </tr>
                                   );
-                                })
-                            )}
+                          })}
                         </tbody>
                       </table>
                     </div>
+                  </div>
                   </div>
                 ) : detailTab === 'addendums' ? (
                   /* Tab Riwayat Adendum: Kontrak Awal -> Adendum 1 -> Adendum 2 */
@@ -3421,12 +3911,24 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
                           </span>
                         </div>
                         <div>
-                          <span className="text-slate-400 block">Bunga Per Bulan Awal</span>
+                          <span className="text-slate-400 block">
+                            {detailAsset.paymentMethod === 'FULL_BALLOON'
+                              ? 'Bunga Akumulasi Awal'
+                              : 'Bunga Per Bulan Awal'}
+                          </span>
                           <span className="font-mono font-semibold text-blue-800">
-                            {originalSnapshot
+                            {detailAsset.paymentMethod === 'FULL_BALLOON'
+                              ? originalSnapshot
+                                ? originalSnapshot.interestInputType === 'RP'
+                                  ? `Rp ${formatIDR(originalSnapshot.monthlyInterestAmount)} (total)`
+                                  : `${originalSnapshot.monthlyInterestRate}% / bln`
+                                : detailAsset.interestInputType === 'PERCENT'
+                                ? `${detailAsset.monthlyInterestRate}% / bln`
+                                : `Rp ${formatIDR(detailAsset.monthlyInterestAmount)} (total)`
+                              : originalSnapshot
                               ? originalSnapshot.interestInputType === 'RP'
                                 ? `Rp ${formatIDR(originalSnapshot.monthlyInterestAmount)}/bln`
-                                : `${originalSnapshot.monthlyInterestRate}%/bln`
+                                : `${originalSnapshot.monthlyInterestRate}% / bln`
                               : `Rp ${formatIDR(getAssetTableMonthlyBunga(detailAsset))}/bln`}
                           </span>
                         </div>
@@ -3926,6 +4428,8 @@ export const InvestmentView: React.FC<InvestmentViewProps> = ({
                                 <td className="py-1.5 px-2.5">
                                   {r.input.paymentMethod === 'ANUITAS'
                                     ? 'Pokok + Bunga'
+                                    : r.input.paymentMethod === 'FULL_BALLOON'
+                                    ? 'Bunga + Pokok di Akhir'
                                     : 'Pokok di Akhir'}
                                 </td>
                               </tr>

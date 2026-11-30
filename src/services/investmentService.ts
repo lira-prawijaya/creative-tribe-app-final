@@ -54,6 +54,7 @@ import { getEndOfMonthISODate } from './opexService';
 import {
   addMonthsToInvestmentKey,
   buildInvestmentSchedule,
+  computeAnnuityMonthlyInstallment,
   computeLoanEndDate,
   computeMonthlyInterestForBalance,
   getEffectiveAssetBonusDate,
@@ -72,7 +73,11 @@ let channelSeq = 0;
 
 const VALID_CATEGORIES = new Set<InvestmentCategory>(INVESTMENT_CATEGORIES);
 const VALID_STATUSES = new Set<InvestmentStatus>(['Aktif', 'Lunas', 'Ditunda']);
-const VALID_METHODS = new Set<InvestmentPaymentMethod>(['ANUITAS', 'BALLOON']);
+const VALID_METHODS = new Set<InvestmentPaymentMethod>([
+  'ANUITAS',
+  'BALLOON',
+  'FULL_BALLOON',
+]);
 const VALID_INPUT_TYPES = new Set<InterestInputType>(['RP', 'PERCENT']);
 
 function generateInvestmentId(): string {
@@ -102,6 +107,19 @@ export function isInvestmentActiveInMonth(
   if (asset.status === 'Ditunda') {
     return { active: false, installmentNumber: 0 };
   }
+  const bonusMonth = getEffectiveAssetBonusDate(asset).slice(0, 7);
+  const hasBonus =
+    (Number(asset.bonusAmount) || 0) > 0 || (Number(asset.bonusRate) || 0) > 0;
+  if (asset.paymentMethod === 'FULL_BALLOON') {
+    const endMonth = getEffectiveAssetEndDate(asset).slice(0, 7);
+    if (endMonth === monthKey) {
+      return { active: true, installmentNumber: asset.tenorMonths };
+    }
+    if (hasBonus && bonusMonth === monthKey) {
+      return { active: true, installmentNumber: 0 };
+    }
+    return { active: false, installmentNumber: 0 };
+  }
   const firstInstallmentMonthKey = getFirstInstallmentMonthKey(asset);
   const offset = getMonthIndexOffset(firstInstallmentMonthKey, monthKey);
   if (offset >= 0 && offset < asset.tenorMonths) {
@@ -113,9 +131,6 @@ export function isInvestmentActiveInMonth(
       return { active: true, installmentNumber: 0 };
     }
   }
-  const bonusMonth = getEffectiveAssetBonusDate(asset).slice(0, 7);
-  const hasBonus =
-    (Number(asset.bonusAmount) || 0) > 0 || (Number(asset.bonusRate) || 0) > 0;
   if (hasBonus && bonusMonth === monthKey) {
     return { active: true, installmentNumber: 0 };
   }
@@ -219,6 +234,7 @@ function sanitizeOriginalContract(
   const startDate =
     normalizeToIsoDate(raw.startDate) ??
     `${startMonthKey}-${String(dueDay ?? 1).padStart(2, '0')}`;
+  const installmentStartDate = normalizeToIsoDate(raw.installmentStartDate);
   const endDate =
     normalizeToIsoDate(raw.endDate) ?? computeLoanEndDate(startDate, tenorMonths);
   const bonusDate = normalizeToIsoDate(raw.bonusDate) ?? endDate;
@@ -257,6 +273,7 @@ function sanitizeOriginalContract(
     tenorMonths,
     startMonthKey,
     startDate,
+    ...(installmentStartDate ? { installmentStartDate } : {}),
     endDate,
     ...(dueDay ? { dueDay } : {}),
     notes: String(raw.notes ?? '').trim().slice(0, INVESTMENT_SCHEMA_LIMITS.notesMax),
@@ -365,8 +382,17 @@ function sanitizeAddendums(rawList: unknown): InvestmentAddendum[] | undefined {
 
 export function sanitizeInvestmentInput(input: InvestmentInput): InvestmentInput {
   const defaultMonth = getTodayISODate().slice(0, 7);
+  const paymentMethod: InvestmentPaymentMethod = VALID_METHODS.has(input.paymentMethod)
+    ? input.paymentMethod
+    : 'ANUITAS';
   const startDateCandidate = normalizeToIsoDate(input.startDate);
-  const startMonthKey = startDateCandidate
+  const installmentStartDateCandidate =
+    paymentMethod !== 'FULL_BALLOON'
+      ? normalizeToIsoDate(input.installmentStartDate)
+      : undefined;
+  const startMonthKey = installmentStartDateCandidate
+    ? installmentStartDateCandidate.slice(0, 7)
+    : startDateCandidate
     ? addMonthsToInvestmentKey(startDateCandidate.slice(0, 7), 1)
     : INVESTMENT_SCHEMA_LIMITS.monthKeyPattern.test(input.startMonthKey)
     ? input.startMonthKey
@@ -397,9 +423,6 @@ export function sanitizeInvestmentInput(input: InvestmentInput): InvestmentInput
     ? input.category
     : 'Pinjaman / Kredit';
   const status = VALID_STATUSES.has(input.status) ? input.status : 'Aktif';
-  const paymentMethod: InvestmentPaymentMethod = VALID_METHODS.has(input.paymentMethod)
-    ? input.paymentMethod
-    : 'ANUITAS';
   const interestInputType: InterestInputType = VALID_INPUT_TYPES.has(
     input.interestInputType
   )
@@ -525,6 +548,9 @@ export function sanitizeInvestmentInput(input: InvestmentInput): InvestmentInput
     tenorMonths,
     startMonthKey,
     startDate: effectiveStartDate,
+    ...(installmentStartDateCandidate
+      ? { installmentStartDate: installmentStartDateCandidate }
+      : {}),
     endDate: effectiveEndDate,
     cutoffDate,
     legacyLateFeeBeforeCutoff,
@@ -590,6 +616,12 @@ function normalizeInvestment(raw: Record<string, unknown>, fallbackId: string): 
   const rawStartDate = normalizeToIsoDate(
     raw.contract_date ?? raw.startDate ?? meta.contract_date ?? meta.startDate
   );
+  const rawInstallmentStartDate = normalizeToIsoDate(
+    raw.installment_start_date ??
+      raw.installmentStartDate ??
+      meta.installment_start_date ??
+      meta.installmentStartDate
+  );
   const rawEndDate = normalizeToIsoDate(
     raw.due_date ?? raw.endDate ?? meta.due_date ?? meta.endDate
   );
@@ -638,11 +670,25 @@ function normalizeInvestment(raw: Record<string, unknown>, fallbackId: string): 
   const rawKeterangan = unpackedKeterangan || String(meta.keterangan ?? '');
 
   const rawPaymentMethod =
-    raw.payment_method ?? raw.paymentMethod ?? meta.payment_method ?? meta.paymentMethod;
+    meta.actual_payment_method ??
+    meta.actualPaymentMethod ??
+    raw.payment_method ??
+    raw.paymentMethod ??
+    meta.payment_method ??
+    meta.paymentMethod;
+  const rawPaymentMethodUpper = String(rawPaymentMethod ?? '').trim().toUpperCase();
   const keteranganLower = String(rawKeterangan ?? '').toLowerCase();
   const inferredMethod: InvestmentPaymentMethod =
-    rawPaymentMethod === 'ANUITAS' || rawPaymentMethod === 'BALLOON'
-      ? (rawPaymentMethod as InvestmentPaymentMethod)
+    rawPaymentMethodUpper === 'FULL_BALLOON' ||
+    rawPaymentMethodUpper === 'FULL BALLOON' ||
+    rawPaymentMethodUpper === 'BUNGA_POKOK_DI_AKHIR' ||
+    rawPaymentMethodUpper === 'BUNGA + POKOK DI AKHIR'
+      ? 'FULL_BALLOON'
+      : rawPaymentMethodUpper === 'ANUITAS' || rawPaymentMethodUpper === 'BALLOON'
+      ? (rawPaymentMethodUpper as InvestmentPaymentMethod)
+      : keteranganLower.includes('bunga + pokok di akhir') ||
+        keteranganLower.includes('full balloon')
+      ? 'FULL_BALLOON'
       : keteranganLower.includes('pokok + bunga') ||
         keteranganLower.includes('pokok+bunga') ||
         keteranganLower.includes('anuitas')
@@ -760,6 +806,7 @@ function normalizeInvestment(raw: Record<string, unknown>, fallbackId: string): 
         getTodayISODate().slice(0, 7)
     ),
     startDate: rawStartDate,
+    installmentStartDate: rawInstallmentStartDate,
     endDate: rawEndDate,
     cutoffDate:
       normalizeToIsoDate(
@@ -876,7 +923,12 @@ function toCoreDbPayload(
   options?: { id?: string }
 ): Record<string, unknown> {
   const coreNotes =
-    clean.notes?.trim() || (clean.paymentMethod === 'ANUITAS' ? 'Pokok + Bunga' : '');
+    clean.notes?.trim() ||
+    (clean.paymentMethod === 'ANUITAS'
+      ? 'Pokok + Bunga'
+      : clean.paymentMethod === 'FULL_BALLOON'
+      ? 'Bunga + Pokok di Akhir'
+      : '');
   const contractDateIso = normalizeToIsoDate(clean.startDate) ?? null;
   const dueDateIso = normalizeToIsoDate(clean.endDate) ?? null;
   const dueDayInt = parseDueDay(clean.dueDay) ?? null;
@@ -904,6 +956,10 @@ function toFullDbPayload(
   options?: { id?: string; createdAt?: string; updatedAt?: string }
 ): Record<string, unknown> {
   const bonusDateIso = normalizeToIsoDate(clean.bonusDate) ?? null;
+  const installmentStartDateIso =
+    clean.paymentMethod !== 'FULL_BALLOON'
+      ? normalizeToIsoDate(clean.installmentStartDate) ?? null
+      : null;
   return {
     ...toCoreDbPayload(clean, options),
     monthly_interest: clean.monthlyInterestAmount,
@@ -921,8 +977,10 @@ function toFullDbPayload(
     bonus_amount: clean.bonusAmount ?? 0,
     bonus_rate: clean.bonusRate ?? 0,
     bonus_date: bonusDateIso,
-    monthly_installment: clean.monthlyInstallment,
+    monthly_installment:
+      clean.paymentMethod === 'FULL_BALLOON' ? 0 : clean.monthlyInstallment,
     start_month_key: clean.startMonthKey,
+    installment_start_date: installmentStartDateIso,
     paid_months: clean.paidMonths,
     month_statuses: clean.monthStatuses ?? null,
     month_status_warnas: clean.monthStatusWarnas ?? null,
@@ -998,13 +1056,23 @@ function adaptPayloadToSchema(
   basePayload: Record<string, unknown>,
   clean: InvestmentInput | null,
   schema: SupabaseTableSchema | null,
-  excludedColumns?: ReadonlySet<string>
+  excludedColumns?: ReadonlySet<string>,
+  options?: { fallbackPaymentMethodForConstraint?: boolean }
 ): Record<string, unknown> {
   const adapted: Record<string, unknown> = { ...basePayload };
+  const forcedMeta: Record<string, unknown> = {};
+  if (
+    options?.fallbackPaymentMethodForConstraint &&
+    adapted.payment_method === 'FULL_BALLOON'
+  ) {
+    adapted.payment_method = 'BALLOON';
+    forcedMeta.actual_payment_method = 'FULL_BALLOON';
+  }
 
   // Normalisasi semua kolom tanggal agar tidak mengirim '' ke kolom DATE PostgreSQL
   for (const dateKey of [
     'contract_date',
+    'installment_start_date',
     'due_date',
     'bonus_date',
     'disbursement_paid_date',
@@ -1096,17 +1164,19 @@ function adaptPayloadToSchema(
     dropped.due_day = clean.dueDay;
   }
 
-  if (Object.keys(dropped).length > 0) {
+  const metaToPack: Record<string, unknown> = { ...dropped, ...forcedMeta };
+
+  if (Object.keys(metaToPack).length > 0) {
     if ('paid_months' in payload) {
-      payload.paid_months = packArrayWithMeta(clean?.paidMonths ?? [], dropped);
+      payload.paid_months = packArrayWithMeta(clean?.paidMonths ?? [], metaToPack);
     } else if ('keterangan' in payload) {
       payload.keterangan = packNotesWithMeta(
         String(payload.keterangan ?? ''),
-        dropped,
+        metaToPack,
         4000
       );
     } else if ('notes' in payload) {
-      payload.notes = packNotesWithMeta(String(payload.notes ?? ''), dropped, 4000);
+      payload.notes = packNotesWithMeta(String(payload.notes ?? ''), metaToPack, 4000);
     }
   }
 
@@ -1120,6 +1190,23 @@ function adaptPayloadToSchema(
   return payload;
 }
 
+function isPaymentMethodConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { code?: unknown; message?: unknown; details?: unknown };
+  const code = String(rec.code ?? '').trim();
+  const msg = `${String(rec.message ?? '')} ${String(rec.details ?? '')}`.toLowerCase();
+  if ((code === '23514' || code === '22P02') && msg.includes('payment_method')) {
+    return true;
+  }
+  if (
+    msg.includes('payment_method') &&
+    (msg.includes('check') || msg.includes('constraint') || msg.includes('enum'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 async function runInvestmentMutationWithFallback<T>(params: {
   operation: 'insert' | 'update' | 'upsert';
   basePayload: Record<string, unknown>;
@@ -1131,14 +1218,26 @@ async function runInvestmentMutationWithFallback<T>(params: {
   const missingCandidates = new Set<string>();
   let candidateIdx = 0;
   let retriedWithFreshSchema = false;
+  let fallbackPaymentMethodForConstraint = false;
 
-  let payload = adaptPayloadToSchema(params.basePayload, params.clean, schema, excluded);
+  let payload = adaptPayloadToSchema(params.basePayload, params.clean, schema, excluded, {
+    fallbackPaymentMethodForConstraint,
+  });
   console.log(`[Supabase][${TABLE_NAME}] ${params.operation} payload:`, payload);
 
   let result = await params.execute(payload);
   if (!result.error) return result;
 
   for (let attempt = 0; attempt < 35 && result.error; attempt += 1) {
+    if (!fallbackPaymentMethodForConstraint && isPaymentMethodConstraintError(result.error)) {
+      fallbackPaymentMethodForConstraint = true;
+      payload = adaptPayloadToSchema(params.basePayload, params.clean, schema, excluded, {
+        fallbackPaymentMethodForConstraint,
+      });
+      result = await params.execute(payload);
+      continue;
+    }
+
     if (isMissingColumnSupabaseError(result.error)) {
       invalidateSupabaseTableSchema(TABLE_NAME);
       const col = extractMissingColumnFromError(result.error);
@@ -1146,7 +1245,9 @@ async function runInvestmentMutationWithFallback<T>(params: {
         excluded.add(col);
         missingCandidates.add(col);
         removeObservedTableColumn(TABLE_NAME, col);
-        payload = adaptPayloadToSchema(params.basePayload, params.clean, schema, excluded);
+        payload = adaptPayloadToSchema(params.basePayload, params.clean, schema, excluded, {
+          fallbackPaymentMethodForConstraint,
+        });
         delete payload[col];
 
         // Jika sebelumnya gagal saat mencoba kandidat kolom integer day tertentu, lanjut ke kandidat berikutnya
@@ -1198,7 +1299,9 @@ async function runInvestmentMutationWithFallback<T>(params: {
         invalidateSupabaseTableSchema(TABLE_NAME);
         schema = await resolveTableWhitelistSchema(TABLE_NAME);
         if (schema) {
-          payload = adaptPayloadToSchema(params.basePayload, params.clean, schema, excluded);
+          payload = adaptPayloadToSchema(params.basePayload, params.clean, schema, excluded, {
+            fallbackPaymentMethodForConstraint,
+          });
           console.log(
             `[Supabase][${TABLE_NAME}] ${params.operation} retry payload (fresh schema):`,
             payload
@@ -1209,7 +1312,13 @@ async function runInvestmentMutationWithFallback<T>(params: {
       }
 
       const nextPayload: Record<string, unknown> = { ...payload };
-      for (const dateKey of ['contract_date', 'due_date', 'bonus_date', 'cutoff_date'] as const) {
+      for (const dateKey of [
+        'contract_date',
+        'installment_start_date',
+        'due_date',
+        'bonus_date',
+        'cutoff_date',
+      ] as const) {
         if (dateKey in nextPayload) {
           nextPayload[dateKey] = nextPayload[dateKey]
             ? normalizeToIsoDate(nextPayload[dateKey]) ?? null
@@ -1285,12 +1394,20 @@ function sortInvestments(items: InvestmentAsset[]): InvestmentAsset[] {
   });
 }
 
-function notifyListeners(items: InvestmentAsset[]): void {
+let lastNotifiedSignature: string | null = null;
+
+function notifyListeners(items: InvestmentAsset[]): boolean {
   const sorted = sortInvestments(items);
+  const signature = JSON.stringify(sorted);
+  if (signature === lastNotifiedSignature) {
+    return false;
+  }
+  lastNotifiedSignature = signature;
   latestInvestments = sorted;
   for (const listener of listeners) {
     listener(sorted);
   }
+  return true;
 }
 
 export async function getInvestments(): Promise<InvestmentAsset[]> {
@@ -1444,19 +1561,41 @@ export function subscribeInvestments(
   }
 
   let cancelled = false;
+  let hasDeliveredInitial = false;
+  let realtimeTimer: number | null = null;
+  let inFlight: Promise<void> | null = null;
+  let pendingRefetch = false;
 
   const loadFromSupabase = async () => {
     if (cancelled) return;
-    try {
-      const list = await getInvestments();
-      if (cancelled) return;
-      notifyListeners(list);
-    } catch (err) {
-      if (!cancelled) {
-        options?.onError?.(err);
-        onData(latestInvestments);
-      }
+    if (inFlight) {
+      pendingRefetch = true;
+      return inFlight;
     }
+    inFlight = (async () => {
+      try {
+        const list = await getInvestments();
+        if (cancelled) return;
+        const changed = notifyListeners(list);
+        if (!changed && !hasDeliveredInitial) {
+          onData(latestInvestments);
+        }
+        hasDeliveredInitial = true;
+      } catch (err) {
+        if (!cancelled) {
+          options?.onError?.(err);
+          onData(latestInvestments);
+          hasDeliveredInitial = true;
+        }
+      } finally {
+        inFlight = null;
+        if (pendingRefetch && !cancelled) {
+          pendingRefetch = false;
+          void loadFromSupabase();
+        }
+      }
+    })();
+    return inFlight;
   };
 
   void loadFromSupabase();
@@ -1467,13 +1606,24 @@ export function subscribeInvestments(
       'postgres_changes',
       { event: '*', schema: 'public', table: TABLE_NAME },
       () => {
-        void loadFromSupabase();
+        if (cancelled) return;
+        if (realtimeTimer !== null) {
+          window.clearTimeout(realtimeTimer);
+        }
+        realtimeTimer = window.setTimeout(() => {
+          realtimeTimer = null;
+          void loadFromSupabase();
+        }, 250);
       }
     )
     .subscribe();
 
   return () => {
     cancelled = true;
+    if (realtimeTimer !== null) {
+      window.clearTimeout(realtimeTimer);
+      realtimeTimer = null;
+    }
     listeners.delete(onData);
     void supabase?.removeChannel(channel);
   };
@@ -1572,6 +1722,9 @@ export async function addInvestmentAddendum(
     tenorMonths: target.tenorMonths,
     startMonthKey: target.startMonthKey,
     startDate: getEffectiveAssetStartDate(target),
+    ...(target.installmentStartDate
+      ? { installmentStartDate: target.installmentStartDate }
+      : {}),
     endDate: getEffectiveAssetEndDate(target),
     dueDay: target.dueDay,
     notes: target.notes,
@@ -1645,6 +1798,23 @@ export async function addInvestmentAddendum(
         inputTotalCicilan - resolvedNewFixedPrincipal
       );
       resolvedNewMonthlyInstallment = resolvedNewFixedPrincipal + resolvedNewInterestAmount;
+    } else if (submission.newInterestInputType === 'PERCENT') {
+      const annuityPmt = computeAnnuityMonthlyInstallment({
+        principalAmount: remainingPrincipalForNewTerm,
+        monthlyInterestRate: newRatePct,
+        tenorMonths: Math.max(1, additionalTenorMonths),
+      });
+      const firstMonthBunga = computeMonthlyInterestForBalance({
+        remainingPrincipal: remainingPrincipalForNewTerm,
+        interestInputType: 'PERCENT',
+        monthlyInterestAmount: 0,
+        monthlyInterestRate: newRatePct,
+        paymentMethod: 'ANUITAS',
+        initialPrincipalBasis: newTotalPrincipal,
+      });
+      resolvedNewInterestAmount = firstMonthBunga;
+      resolvedNewFixedPrincipal = Math.max(0, annuityPmt - firstMonthBunga);
+      resolvedNewMonthlyInstallment = annuityPmt;
     } else {
       resolvedNewFixedPrincipal = rawPerMonth;
       const firstMonthBunga = computeMonthlyInterestForBalance({
@@ -1657,6 +1827,8 @@ export async function addInvestmentAddendum(
       });
       resolvedNewMonthlyInstallment = resolvedNewFixedPrincipal + firstMonthBunga;
     }
+  } else if (target.paymentMethod === 'FULL_BALLOON') {
+    resolvedNewMonthlyInstallment = 0;
   } else {
     resolvedNewMonthlyInstallment = computeMonthlyInterestForBalance({
       remainingPrincipal: newTotalPrincipal,

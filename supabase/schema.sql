@@ -6,6 +6,7 @@ create table if not exists public.investments (
   id uuid primary key,
   contract_number text not null default '',
   contract_date date,
+  installment_start_date date,
   period_months integer not null default 1,
   interest_payment_day integer,
   interest_payment_date date,
@@ -17,7 +18,7 @@ create table if not exists public.investments (
   status text not null default 'Aktif',
   institution text not null default '-',
   category text not null default 'Pinjaman / Kredit',
-  payment_method text not null default 'ANUITAS',
+  payment_method text not null default 'ANUITAS', -- ANUITAS | BALLOON | FULL_BALLOON
   fixed_principal_per_month bigint not null default 0,
   interest_input_type text not null default 'PERCENT',
   monthly_interest_rate double precision not null default 0,
@@ -335,6 +336,11 @@ create table if not exists public.projection_manual_items (
 
 create index if not exists idx_projection_manual_items_periode_section
   on public.projection_manual_items (periode, section);
+
+alter table public.projection_manual_items add column if not exists account_id text;
+alter table public.projection_manual_items add column if not exists type text;
+alter table public.projection_manual_items add column if not exists source text not null default 'Manual';
+alter table public.projection_manual_items add column if not exists status text not null default 'Projection';
 
 alter table public.projection_manual_items enable row level security;
 

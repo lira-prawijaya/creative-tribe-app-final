@@ -359,17 +359,22 @@ export function parseAndValidateInvestmentCsv(
     }
 
     const metodeLower = metodeRaw.toLowerCase();
+    const isFullBalloon =
+      metodeLower === 'bunga + pokok di akhir' ||
+      metodeLower === 'bunga+pokok di akhir' ||
+      metodeLower === 'full balloon' ||
+      metodeLower === 'full_balloon';
     const isPokokPlusBunga =
       metodeLower === 'pokok + bunga' ||
       metodeLower === 'pokok+bunga' ||
       metodeLower === 'anuitas';
     const isPokokAkhir =
       metodeLower === 'pokok di akhir' || metodeLower === 'balloon';
-    if (!isPokokPlusBunga && !isPokokAkhir) {
+    if (!isPokokPlusBunga && !isPokokAkhir && !isFullBalloon) {
       pushErr(
         'Metode',
         metodeRaw,
-        'Metode harus "Pokok di Akhir" atau "Pokok + Bunga".'
+        'Metode harus "Pokok di Akhir", "Pokok + Bunga", atau "Bunga + Pokok di Akhir".'
       );
     }
 
@@ -388,11 +393,15 @@ export function parseAndValidateInvestmentCsv(
     const bonusVal = parsedBonus ?? 0;
     const dendaVal = parsedDenda ?? 0;
     const tenorVal = parsedTenor!;
-    const paymentMethod = isPokokPlusBunga ? 'ANUITAS' : 'BALLOON';
+    const paymentMethod = isFullBalloon
+      ? 'FULL_BALLOON'
+      : isPokokPlusBunga
+      ? 'ANUITAS'
+      : 'BALLOON';
 
     let fixedPrincipalPerMonth = 0;
     let monthlyInterestAmount = bungaVal;
-    let monthlyInstallment = bungaVal;
+    let monthlyInstallment = isFullBalloon ? 0 : bungaVal;
 
     if (paymentMethod === 'ANUITAS') {
       const rawFixed = Math.round(principalVal / Math.max(1, tenorVal));

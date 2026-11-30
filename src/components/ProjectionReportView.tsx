@@ -18,6 +18,19 @@ import {
   X,
 } from 'lucide-react';
 import {
+  addAccountAndOpeningBalance,
+  deleteBankAccount,
+  fetchBalances,
+  getCachedBalances,
+  getSelectedBalanceDateLocal,
+  renameBankAccount,
+  saveAllOpeningBalances,
+  saveOpeningBalance as saveOpeningBalanceToBalances,
+  seedDefaultAccountsToBalances,
+  setSelectedBalanceDateLocal,
+  subscribeBalances,
+} from '../services/balanceService';
+import {
   createDefaultBossReportMonth,
   generateBossRowId,
   refreshBossReportMonthsFromSupabase,
@@ -33,6 +46,7 @@ import {
 import {
   createProjectionManualItem,
   deleteProjectionManualItem,
+  refreshProjectionManualItemsFromSupabase,
   updateProjectionManualItem,
   updateProjectionManualItemStatus,
 } from '../services/projectionManualService';
@@ -79,7 +93,12 @@ import {
   getMonthSelectorOptions,
   normalizeMonthKeyYYYYMM,
 } from '../utils/bossReportCalc';
-import { computeDueTunggakanStatus, formatIDR, getTodayISODate } from '../utils/format';
+import {
+  computeDueTunggakanStatus,
+  formatIDR,
+  getTodayISODate,
+  normalizeToIsoDate,
+} from '../utils/format';
 import {
   exportBossReportToExcel,
   exportBossReportToPDF,
@@ -523,11 +542,15 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
     }
   };
 
+  const lastRequestedRangeRef = useRef<string | null>(null);
   useEffect(() => {
     if (!onLoadRangeData) return;
     if (isInvalidPeriodRange || isExceedingMaxRange) return;
+    const rangeKey = `${activeStartMonthKey}::${activeEndMonthKey}`;
+    if (lastRequestedRangeRef.current === rangeKey) return;
 
     const timer = window.setTimeout(() => {
+      lastRequestedRangeRef.current = rangeKey;
       void onLoadRangeData(activeStartMonthKey, activeEndMonthKey);
     }, 300);
 
@@ -634,6 +657,7 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
     namaItem: string;
     nominal: string;
     periode: string;
+    accountId: string;
     keterangan: string;
     projectId: string;
     projectName: string;
@@ -762,20 +786,69 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
     targetMonthKey: string;
   } | null>(null);
 
-  const activeMonthData: BossReportMonthData = useMemo(() => {
-    return (
-      bossReportMonths[selectedMonthKey] ?? createDefaultBossReportMonth(selectedMonthKey)
-    );
-  }, [bossReportMonths, selectedMonthKey]);
+  const [balanceAsOfDate, setBalanceAsOfDate] = useState<string>(() =>
+    getSelectedBalanceDateLocal()
+  );
+  const [liveBalanceAccounts, setLiveBalanceAccounts] = useState<BankAccountRow[] | null>(
+    () => getCachedBalances()
+  );
 
   useEffect(() => {
-    setOpeningBalanceDraft(
-      typeof activeMonthData.manualOpeningBalance === 'number' &&
-        Number.isFinite(activeMonthData.manualOpeningBalance)
-        ? String(activeMonthData.manualOpeningBalance)
-        : ''
+    const unsub = subscribeBalances((snapshot) => {
+      if (snapshot.accounts !== null) {
+        setLiveBalanceAccounts(snapshot.accounts);
+      }
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchBalances()
+      .then((res) => {
+        if (!cancelled) {
+          setLiveBalanceAccounts(res.accounts);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.error('[ProjectionReportView] Gagal memuat tabel balances:', err);
+          const msg = err instanceof Error ? err.message : String(err);
+          setExportError(`Gagal: ${msg}`);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const activeMonthData: BossReportMonthData = useMemo(() => {
+    const base =
+      bossReportMonths[selectedMonthKey] ?? createDefaultBossReportMonth(selectedMonthKey);
+    // Sumber data tunggal untuk rekening & saldo awal adalah tabel `balances` (jika 0 records -> [])
+    const accountsToUse = liveBalanceAccounts ?? [];
+    const sum = accountsToUse.reduce(
+      (s, a) => s + (Number.isFinite(a.balance) ? a.balance : 0),
+      0
     );
-  }, [selectedMonthKey, activeMonthData.manualOpeningBalance]);
+    const { manualOpeningBalance: _ignored, ...rest } = base;
+    void _ignored;
+    return {
+      ...rest,
+      asOfDate: balanceAsOfDate,
+      accounts: accountsToUse,
+      ...(sum === 0 ? { manualOpeningBalance: 0 } : {}),
+    };
+  }, [bossReportMonths, selectedMonthKey, liveBalanceAccounts, balanceAsOfDate]);
+
+  useEffect(() => {
+    const sum = (liveBalanceAccounts ?? []).reduce(
+      (s, a) => s + (Number.isFinite(a.balance) ? a.balance : 0),
+      0
+    );
+    const nextDraft = sum !== 0 ? String(sum) : '';
+    setOpeningBalanceDraft((prev) => (prev === nextDraft ? prev : nextDraft));
+  }, [selectedMonthKey, liveBalanceAccounts]);
 
   const effectiveMonthData: BossReportMonthData = useMemo(() => {
     const trimmed = openingBalanceDraft.trim();
@@ -792,12 +865,11 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
   }, [activeMonthData, openingBalanceDraft]);
 
   const autoPreviewMonthsMap = useMemo(() => {
-    if (effectiveMonthData === activeMonthData) return bossReportMonths;
     return {
       ...bossReportMonths,
       [selectedMonthKey]: effectiveMonthData,
     };
-  }, [bossReportMonths, selectedMonthKey, effectiveMonthData, activeMonthData]);
+  }, [bossReportMonths, selectedMonthKey, effectiveMonthData]);
 
   const viewModel = useMemo(
     () =>
@@ -836,7 +908,7 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
     for (const row of viewModel.cashInRows) {
       if (row.cashInSource === 'investmentDisbursement') {
         disbursementCount += 1;
-      } else if (row.cashInSource === 'manual') {
+      } else if (row.cashInSource === 'manual' || row.source === 'Manual') {
         manualCount += 1;
       } else {
         invoiceCount += 1;
@@ -852,6 +924,11 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
 
   const filteredCashInRows = useMemo(() => {
     if (cashInSourceFilter === 'all') return viewModel.cashInRows;
+    if (cashInSourceFilter === 'manual') {
+      return viewModel.cashInRows.filter(
+        (row) => row.cashInSource === 'manual' || row.source === 'Manual'
+      );
+    }
     return viewModel.cashInRows.filter(
       (row) => (row.cashInSource ?? 'invoice') === cashInSourceFilter
     );
@@ -1047,155 +1124,247 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
     sectionTarget?: 'cashIn' | CashOutGroupKey
   ): Promise<boolean> => persistMonthFor(selectedMonthKey, updater, sectionTarget);
 
-  // --- Saldo Awal & Account handlers ---
-  const handleSaveOpeningBalance = (e: React.FormEvent) => {
+  // --- Saldo Awal & Account handlers (strictly via tabel `balances`) ---
+  const handleSaveOpeningBalance = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isBossMode) return;
     const trimmed = openingBalanceDraft.trim();
+    const currentAccounts = activeMonthData.accounts;
+    const primaryAcc =
+      currentAccounts.find((a) => a.isPrimary) ?? currentAccounts[0];
+    if (!primaryAcc) {
+      showToast('error', 'Gagal: Belum ada rekening di tabel balances. Tambahkan rekening dulu.');
+      return;
+    }
+
     if (!trimmed || trimmed === '-') {
-      persistMonth((prev) => {
-        const { manualOpeningBalance: _removed, ...rest } = prev;
-        void _removed;
-        return rest;
-      });
-      setOpeningBalanceDraft('');
-      setCopyFeedback(
-        `Saldo Awal ${viewModel.monthFullLabel} dikembalikan ke otomatis (sisa bulan lalu ${viewModel.previousMonthLabel}).`
-      );
-      window.setTimeout(() => setCopyFeedback(null), 4000);
+      try {
+        setExportError(null);
+        const refreshed = await saveAllOpeningBalances(
+          currentAccounts.map((a) => ({ ...a, balance: 0 }))
+        );
+        setLiveBalanceAccounts(refreshed.accounts);
+        setOpeningBalanceDraft('');
+        const msg = 'Saldo Awal direset ke Rp 0 di tabel balances.';
+        setCopyFeedback(msg);
+        showToast('success', msg);
+        window.setTimeout(() => setCopyFeedback(null), 4000);
+      } catch (err) {
+        console.error('[ProjectionReportView] reset opening balance error:', err);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        setExportError(`Gagal: ${errMsg}`);
+        showToast('error', `Gagal: ${errMsg}`);
+      }
       return;
     }
 
     const parsed = Number(trimmed);
-    if (!Number.isFinite(parsed)) return;
+    if (!Number.isFinite(parsed)) {
+      showToast('error', 'Gagal: Nominal Saldo Awal tidak valid.');
+      return;
+    }
     const safeOpening = Math.round(parsed);
+    const otherAccountsSum = currentAccounts
+      .filter((a) => a.id !== primaryAcc.id)
+      .reduce((s, a) => s + (Number.isFinite(a.balance) ? a.balance : 0), 0);
+    const primaryTargetBalance = safeOpening - otherAccountsSum;
 
-    persistMonth((prev) => ({
-      ...prev,
-      manualOpeningBalance: safeOpening,
-    }));
-    setCopyFeedback(
-      `Saldo Awal ${viewModel.monthFullLabel} disimpan: ${formatSignedCurrency(safeOpening)}.`
-    );
-    window.setTimeout(() => setCopyFeedback(null), 4000);
+    try {
+      setExportError(null);
+      const refreshed = await saveOpeningBalanceToBalances({
+        accountId: primaryAcc.id,
+        accountName: primaryAcc.name,
+        openingBalance: primaryTargetBalance,
+      });
+      setLiveBalanceAccounts(refreshed.accounts);
+      const msg = `Saldo Awal ${viewModel.monthFullLabel} berhasil disimpan ke tabel balances: ${formatSignedCurrency(safeOpening)}.`;
+      setCopyFeedback(msg);
+      showToast('success', msg);
+      window.setTimeout(() => setCopyFeedback(null), 4000);
+    } catch (err) {
+      console.error('[ProjectionReportView] handleSaveOpeningBalance error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setExportError(`Gagal: ${errMsg}`);
+      showToast('error', `Gagal: ${errMsg}`);
+    }
   };
 
-  const handleResetOpeningBalanceAuto = () => {
+  const handleResetOpeningBalanceAuto = async () => {
     if (isBossMode) return;
-    persistMonth((prev) => {
-      const { manualOpeningBalance: _removed, ...rest } = prev;
-      void _removed;
-      return rest;
-    });
-    setOpeningBalanceDraft('');
-    setCopyFeedback(
-      `Saldo Awal ${viewModel.monthFullLabel} menggunakan otomatis sisa bulan lalu (${viewModel.previousMonthLabel}).`
-    );
-    window.setTimeout(() => setCopyFeedback(null), 4000);
+    const currentAccounts = activeMonthData.accounts;
+    try {
+      setExportError(null);
+      const refreshed = await saveAllOpeningBalances(
+        currentAccounts.map((a) => ({ ...a, balance: 0 }))
+      );
+      setLiveBalanceAccounts(refreshed.accounts);
+      setOpeningBalanceDraft('');
+      const msg = 'Saldo Awal direset ke Rp 0 di tabel balances.';
+      setCopyFeedback(msg);
+      showToast('success', msg);
+      window.setTimeout(() => setCopyFeedback(null), 4000);
+    } catch (err) {
+      console.error('[ProjectionReportView] handleResetOpeningBalanceAuto error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setExportError(`Gagal: ${errMsg}`);
+      showToast('error', `Gagal: ${errMsg}`);
+    }
   };
 
-  const handleUpdateAsOfDate = (nextDate: string) => {
-    if (!nextDate) return;
-    persistMonth((prev) => ({ ...prev, asOfDate: nextDate }));
+  const handleUpdateAsOfDate = async (nextDate: string): Promise<boolean> => {
+    if (isBossMode) return false;
+    const cleanDate = normalizeToIsoDate(nextDate);
+    if (!cleanDate) {
+      const msg = 'Format tanggal saldo rekening tidak valid.';
+      showToast('error', `Gagal: ${msg}`);
+      throw new Error(msg);
+    }
+
+    try {
+      setExportError(null);
+      setSelectedBalanceDateLocal(cleanDate);
+      setBalanceAsOfDate(cleanDate);
+      const res = await fetchBalances();
+      setLiveBalanceAccounts(res.accounts);
+      showToast('success', `Tanggal tampilan diubah ke Per ${cleanDate}.`);
+      return true;
+    } catch (err) {
+      console.error('[ProjectionReportView] handleUpdateAsOfDate error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const fullErr = `Gagal: ${errMsg}`;
+      setExportError(fullErr);
+      showToast('error', fullErr);
+      throw new Error(fullErr);
+    }
   };
 
-  const handleUpdateAccount = (
+  const handleUpdateAccount = async (
     accId: string,
     patch: Partial<Pick<BankAccountRow, 'name' | 'balance'>>
-  ) => {
-    persistMonth((prev) => {
-      const prevDisplayed =
-        balanceAccountDetails.find((a) => a.id === accId)?.openingBalance ?? 0;
-      const nextAccounts = prev.accounts.map((acc) =>
-        acc.id === accId ? { ...acc, ...patch } : acc
-      );
-      if (patch.balance !== undefined) {
-        if (prev.manualOpeningBalance !== undefined) {
-          const delta = patch.balance - prevDisplayed;
-          return {
-            ...prev,
-            accounts: nextAccounts,
-            manualOpeningBalance: Math.round(prev.manualOpeningBalance + delta),
-          };
-        }
-        const nextSum = nextAccounts.reduce(
-          (sum, acc) => sum + (Number.isFinite(acc.balance) ? acc.balance : 0),
-          0
-        );
-        if (nextSum === 0 && viewModel.hasPreviousMonthData) {
-          return {
-            ...prev,
-            accounts: nextAccounts,
-            manualOpeningBalance: 0,
-          };
-        }
+  ): Promise<boolean> => {
+    if (isBossMode) return false;
+    const targetAcc = balanceAccountDetails.find((a) => a.id === accId);
+    if (!targetAcc) {
+      const fullErr = 'Gagal: Rekening tidak ditemukan di daftar balances.';
+      setExportError(fullErr);
+      showToast('error', fullErr);
+      throw new Error(fullErr);
+    }
+
+    if (patch.balance !== undefined) {
+      try {
+        setExportError(null);
+        const refreshed = await saveOpeningBalanceToBalances({
+          accountId: accId,
+          accountName: targetAcc.name,
+          openingBalance: patch.balance,
+        });
+        setLiveBalanceAccounts(refreshed.accounts);
+        showToast('success', `Saldo Awal ${targetAcc.name} berhasil disimpan.`);
+        return true;
+      } catch (err) {
+        console.error('[ProjectionReportView] saveOpeningBalance error:', err);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const fullErr = `Gagal: ${errMsg}`;
+        setExportError(fullErr);
+        showToast('error', fullErr);
+        throw new Error(fullErr);
       }
-      return {
-        ...prev,
-        accounts: nextAccounts,
-      };
-    });
+    }
+
+    if (patch.name !== undefined) {
+      try {
+        setExportError(null);
+        const refreshed = await renameBankAccount({
+          accountId: accId,
+          oldName: targetAcc.name,
+          newName: patch.name,
+        });
+        setLiveBalanceAccounts(refreshed.accounts);
+        showToast('success', 'Nama rekening berhasil diperbarui.');
+        return true;
+      } catch (err) {
+        console.error('[ProjectionReportView] renameBankAccount error:', err);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const fullErr = `Gagal: ${errMsg}`;
+        setExportError(fullErr);
+        showToast('error', fullErr);
+        throw new Error(fullErr);
+      }
+    }
+
+    return false;
   };
 
-  const handleDeleteAccount = (accId: string) => {
-    persistMonth((prev) => {
-      const targetAcc = balanceAccountDetails.find((a) => a.id === accId);
-      const removedBal = targetAcc?.openingBalance ?? 0;
-      const filtered = prev.accounts.filter((acc) => acc.id !== accId);
-      const hasPrimary = filtered.some((acc) => acc.isPrimary);
-      const nextAccounts =
-        !hasPrimary && filtered.length > 0
-          ? filtered.map((acc, idx) => (idx === 0 ? { ...acc, isPrimary: true } : acc))
-          : filtered;
-
-      if (prev.manualOpeningBalance !== undefined) {
-        return {
-          ...prev,
-          accounts: nextAccounts,
-          manualOpeningBalance: Math.round(prev.manualOpeningBalance - removedBal),
-        };
-      }
-      const nextSum = nextAccounts.reduce(
-        (sum, acc) => sum + (Number.isFinite(acc.balance) ? acc.balance : 0),
-        0
-      );
-      if (nextSum === 0 && viewModel.hasPreviousMonthData) {
-        return {
-          ...prev,
-          accounts: nextAccounts,
-          manualOpeningBalance: 0,
-        };
-      }
-      return {
-        ...prev,
-        accounts: nextAccounts,
-      };
-    });
+  const handleDeleteAccount = async (accId: string): Promise<boolean> => {
+    if (isBossMode) return false;
+    const targetAcc = balanceAccountDetails.find((a) => a.id === accId);
+    try {
+      setExportError(null);
+      const refreshed = await deleteBankAccount({
+        accountId: accId,
+        accountName: targetAcc?.name ?? '',
+      });
+      setLiveBalanceAccounts(refreshed.accounts);
+      showToast('success', 'Rekening berhasil dihapus.');
+      return true;
+    } catch (err) {
+      console.error('[ProjectionReportView] handleDeleteAccount error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const fullErr = `Gagal: ${errMsg}`;
+      setExportError(fullErr);
+      showToast('error', fullErr);
+      throw new Error(fullErr);
+    }
   };
 
-  const handleAddAccount = (cleanName: string, safeBal: number) => {
-    persistMonth((prev) => {
-      const nextAccounts: BankAccountRow[] = [
-        ...prev.accounts,
-        {
-          id: generateBossRowId('acc'),
-          name: cleanName,
-          balance: safeBal,
-          ...(prev.accounts.length === 0 ? { isPrimary: true } : {}),
-        },
-      ];
-      if (prev.manualOpeningBalance !== undefined) {
-        return {
-          ...prev,
-          accounts: nextAccounts,
-          manualOpeningBalance: Math.round(prev.manualOpeningBalance + safeBal),
-        };
-      }
-      return {
-        ...prev,
-        accounts: nextAccounts,
-      };
-    });
+  const handleAddAccount = async (
+    cleanName: string,
+    safeBal: number
+  ): Promise<boolean> => {
+    if (isBossMode) return false;
+    const trimmedName = cleanName.trim();
+    if (!trimmedName) {
+      const msg = 'Gagal: Nama rekening wajib diisi.';
+      showToast('error', msg);
+      throw new Error(msg);
+    }
+
+    try {
+      setExportError(null);
+      const refreshed = await addAccountAndOpeningBalance({
+        name: trimmedName,
+        openingBalance: safeBal,
+      });
+      setLiveBalanceAccounts(refreshed.accounts);
+      showToast('success', `Rekening "${trimmedName}" berhasil ditambahkan.`);
+      return true;
+    } catch (err) {
+      console.error('[ProjectionReportView] handleAddAccount error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const fullErr = `Gagal: ${errMsg}`;
+      setExportError(fullErr);
+      showToast('error', fullErr);
+      throw new Error(fullErr);
+    }
+  };
+
+  const handleSeedDefaultAccounts = async (): Promise<boolean> => {
+    if (isBossMode) return false;
+    try {
+      setExportError(null);
+      const refreshed = await seedDefaultAccountsToBalances();
+      setLiveBalanceAccounts(refreshed.accounts);
+      showToast('success', '5 rekening default berhasil disimpan ke tabel balances.');
+      return true;
+    } catch (err) {
+      console.error('[ProjectionReportView] handleSeedDefaultAccounts error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const fullErr = `Gagal: ${errMsg}`;
+      setExportError(fullErr);
+      showToast('error', fullErr);
+      throw new Error(fullErr);
+    }
   };
 
   // --- Manual Item & Override handlers ---
@@ -1409,14 +1578,24 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
     }
   };
 
+  const resolveDefaultCashInAccountId = (): string =>
+    activeMonthData.accounts.find((a) => a.isPrimary)?.id ??
+    activeMonthData.accounts[0]?.id ??
+    balanceAccountDetails[0]?.id ??
+    '';
+
   const openCreateProjectionManualModal = (
     section: ProjectionManualSection,
     defaultMonthKey: string = selectedMonthKey
   ) => {
     if (isBossMode) return;
-    const errKey: CashOutGroupKey =
-      section === 'INVESTMENT' ? 'investment' : 'projectCost';
-    setCashOutSectionErrors((prev) => ({ ...prev, [errKey]: null }));
+    if (section === 'CASH_IN') {
+      setCashInStatusError(null);
+    } else {
+      const errKey: CashOutGroupKey =
+        section === 'INVESTMENT' ? 'investment' : 'projectCost';
+      setCashOutSectionErrors((prev) => ({ ...prev, [errKey]: null }));
+    }
     setExportError(null);
     setAddingSection(null);
     setProjectionManualModal({
@@ -1424,7 +1603,8 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
       section,
       namaItem: '',
       nominal: '',
-      periode: defaultMonthKey,
+      periode: normalizeMonthKeyYYYYMM(defaultMonthKey),
+      accountId: resolveDefaultCashInAccountId(),
       keterangan: '',
       projectId: '',
       projectName: '',
@@ -1440,7 +1620,11 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
     const existing = projectionManualById.get(row.projectionManualItemId);
     const section: ProjectionManualSection =
       existing?.section ??
-      (row.section === 'projectCost' ? 'PROJECT_COST' : 'INVESTMENT');
+      (row.section === 'cashIn'
+        ? 'CASH_IN'
+        : row.section === 'projectCost'
+        ? 'PROJECT_COST'
+        : 'INVESTMENT');
     setProjectionManualModal({
       mode: 'edit',
       section,
@@ -1448,6 +1632,8 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
       namaItem: existing?.namaItem ?? row.name,
       nominal: String(existing?.nominal ?? row.amount),
       periode: existing?.periode ?? row.sourceMonthKey ?? selectedMonthKey,
+      accountId:
+        existing?.accountId ?? row.accountId ?? resolveDefaultCashInAccountId(),
       keterangan: existing?.keterangan ?? row.manualKeterangan ?? '',
       projectId: existing?.projectId ?? row.manualProjectId ?? '',
       projectName: existing?.projectName ?? row.manualProjectName ?? '',
@@ -1458,6 +1644,47 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
       isSaving: false,
       error: null,
     });
+  };
+
+  const handleSaveManualCashIn = async (params: {
+    namaItem: string;
+    nominal: number;
+    periode: string;
+    accountId?: string;
+    keterangan?: string;
+    statusWarna?: StatusWarna;
+  }) => {
+    const cleanPeriode = normalizeMonthKeyYYYYMM(params.periode || selectedMonthKey);
+    const activeAccountId =
+      params.accountId?.trim() || resolveDefaultCashInAccountId();
+    const chosenStatusWarna: StatusWarna = params.statusWarna ?? 'PUTIH';
+    const statusLabel =
+      chosenStatusWarna === 'HIJAU'
+        ? 'Paid'
+        : chosenStatusWarna === 'MERAH'
+        ? 'Pending'
+        : 'Projection';
+    const payload: ProjectionManualItemInput = {
+      periode: cleanPeriode,
+      section: 'CASH_IN',
+      namaItem: params.namaItem.trim(),
+      nominal: Math.round(params.nominal),
+      keterangan: (params.keterangan ?? '').trim(),
+      ...(activeAccountId ? { accountId: activeAccountId } : {}),
+      type: 'cash_in',
+      source: 'Manual',
+      status: statusLabel,
+      statusWarna: chosenStatusWarna,
+      createdBy: actorDisplayName,
+    };
+
+    const execCreate = onCreateProjectionManualItem ?? createProjectionManualItem;
+    const created = await execCreate(payload);
+    await refreshProjectionManualItemsFromSupabase().catch(() => undefined);
+    if (isRange && onLoadRangeData) {
+      await onLoadRangeData(activeStartMonthKey, activeEndMonthKey).catch(() => undefined);
+    }
+    return created;
   };
 
   const handleSubmitProjectionManualModal = async (e: React.FormEvent) => {
@@ -1487,12 +1714,29 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
     const chosenProject = projectOptions.find(
       (p) => p.id === projectionManualModal.projectId
     );
+    const activeAccountId =
+      projectionManualModal.accountId || resolveDefaultCashInAccountId();
+    const statusLabel =
+      projectionManualModal.statusWarna === 'HIJAU'
+        ? 'Paid'
+        : projectionManualModal.statusWarna === 'MERAH'
+        ? 'Pending'
+        : 'Projection';
+
     const payload: ProjectionManualItemInput = {
       periode: chosenPeriode,
       section: projectionManualModal.section,
       namaItem: cleanName,
       nominal: safeNominal,
       keterangan: projectionManualModal.keterangan.trim(),
+      ...(projectionManualModal.section === 'CASH_IN'
+        ? {
+            ...(activeAccountId ? { accountId: activeAccountId } : {}),
+            type: 'cash_in',
+            source: 'Manual',
+            status: statusLabel,
+          }
+        : {}),
       ...(projectionManualModal.section === 'PROJECT_COST'
         ? {
             projectId: projectionManualModal.projectId || undefined,
@@ -1510,15 +1754,30 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
     setProjectionManualModal((prev) =>
       prev ? { ...prev, isSaving: true, error: null } : null
     );
-    const errKey: CashOutGroupKey =
-      projectionManualModal.section === 'INVESTMENT' ? 'investment' : 'projectCost';
-    setCashOutSectionErrors((prev) => ({ ...prev, [errKey]: null }));
+    if (projectionManualModal.section === 'CASH_IN') {
+      setCashInStatusError(null);
+    } else {
+      const errKey: CashOutGroupKey =
+        projectionManualModal.section === 'INVESTMENT' ? 'investment' : 'projectCost';
+      setCashOutSectionErrors((prev) => ({ ...prev, [errKey]: null }));
+    }
 
     try {
       if (projectionManualModal.mode === 'create') {
-        const execCreate =
-          onCreateProjectionManualItem ?? createProjectionManualItem;
-        await execCreate(payload);
+        if (projectionManualModal.section === 'CASH_IN') {
+          await handleSaveManualCashIn({
+            namaItem: cleanName,
+            nominal: safeNominal,
+            periode: chosenPeriode,
+            accountId: activeAccountId,
+            keterangan: projectionManualModal.keterangan.trim(),
+            statusWarna: projectionManualModal.statusWarna,
+          });
+        } else {
+          const execCreate =
+            onCreateProjectionManualItem ?? createProjectionManualItem;
+          await execCreate(payload);
+        }
         setProjectionManualModal(null);
         const msg = `Item manual "${cleanName}" (${formatSignedCurrency(
           safeNominal
@@ -1530,6 +1789,9 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
         const execUpdate =
           onUpdateProjectionManualItem ?? updateProjectionManualItem;
         await execUpdate(projectionManualModal.itemId, payload);
+        if (projectionManualModal.section === 'CASH_IN') {
+          await refreshProjectionManualItemsFromSupabase().catch(() => undefined);
+        }
         setProjectionManualModal(null);
         const msg = `Item manual "${cleanName}" berhasil diperbarui di Projection.`;
         setCopyFeedback(msg);
@@ -1565,6 +1827,15 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
       namaItem: patch.namaItem ?? existing.namaItem,
       nominal: patch.nominal ?? existing.nominal,
       keterangan: existing.keterangan,
+      accountId: existing.accountId,
+      type: existing.type,
+      source: existing.source ?? 'Manual',
+      status:
+        nextColor === 'green'
+          ? 'Paid'
+          : nextColor === 'red'
+          ? 'Pending'
+          : 'Projection',
       projectId: existing.projectId,
       projectName: existing.projectName,
       vendor: existing.vendor,
@@ -1624,6 +1895,10 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
   const openAddItem = (
     section: 'cashInManual' | 'operasional' | 'investment' | 'projectCostManual'
   ) => {
+    if (section === 'cashInManual') {
+      openCreateProjectionManualModal('CASH_IN', selectedMonthKey);
+      return;
+    }
     if (section === 'operasional') {
       openCreateOpexModal(selectedMonthKey);
       return;
@@ -1675,7 +1950,15 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
     setIsSavingNewItem(true);
 
     try {
-      if (targetSection === 'operasional') {
+      if (targetSection === 'cashInManual') {
+        await handleSaveManualCashIn({
+          namaItem: cleanName,
+          nominal: safeAmount,
+          periode: selectedMonthKey,
+          accountId: resolveDefaultCashInAccountId(),
+          statusWarna: 'PUTIH',
+        });
+      } else if (targetSection === 'operasional') {
         const { dbStatus, dbWarna } = mapOpexStatusToDbFields('Not Paid');
         const opexInput: OpexInput = {
           name: cleanName,
@@ -2055,6 +2338,15 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
               namaItem: existing.namaItem,
               nominal: existing.nominal,
               keterangan: existing.keterangan,
+              accountId: existing.accountId,
+              type: existing.type,
+              source: existing.source ?? 'Manual',
+              status:
+                nextColor === 'green'
+                  ? 'Paid'
+                  : nextColor === 'red'
+                  ? 'Pending'
+                  : 'Projection',
               projectId: existing.projectId,
               projectName: existing.projectName,
               vendor: existing.vendor,
@@ -2075,6 +2367,9 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
           err instanceof Error
             ? err.message
             : 'Gagal mengubah status item manual Projection.';
+        if (row.section === 'cashIn') {
+          setCashInStatusError(errMsg);
+        }
         showToast('error', errMsg);
       } finally {
         setSavingRowKeys((prev) => {
@@ -2404,7 +2699,8 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
   };
 
   // --- Copy Bulan Lalu (Saldo Awal dari Ending Balance Realisasi bulan lalu, Saldo Rekening, Operasional & Investment manual) ---
-  const handleCopyPreviousMonth = () => {
+  const handleCopyPreviousMonth = async () => {
+    if (isBossMode) return;
     const prevKey = addMonthsToKey(selectedMonthKey, -1);
     const prevMonth = bossReportMonths[prevKey];
     const prevLabel = formatBossMonthFullLabel(prevKey);
@@ -2426,10 +2722,7 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
     );
     const currAllZeroAccounts = activeMonthData.accounts.every((acc) => acc.balance === 0);
 
-    if (
-      !prevMonth &&
-      prevEndingRealisasi === 0
-    ) {
+    if (!prevMonth && prevEndingRealisasi === 0) {
       setCopyFeedback(
         `Belum ada data Saldo Awal, Saldo Rekening, Operasional, atau Investment di ${prevLabel} untuk disalin.`
       );
@@ -2481,21 +2774,44 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
       ...(acc.isPrimary ? { isPrimary: true } : {}),
     }));
 
-    persistMonth((prev) => ({
-      ...prev,
-      manualOpeningBalance: prevEndingRealisasi,
-      ...(shouldCopyAccounts ? { accounts: copiedAccounts } : {}),
-      operasional: [...prev.operasional, ...copiedOp],
-      investment: [...prev.investment, ...copiedInv],
-    }));
-    setOpeningBalanceDraft(String(prevEndingRealisasi));
+    try {
+      setExportError(null);
+      if (shouldCopyAccounts) {
+        if (copiedAccounts.length === 0) {
+          throw new Error('Belum ada rekening di tabel balances. Tambahkan rekening terlebih dahulu.');
+        }
+        const refreshed = await saveAllOpeningBalances(copiedAccounts);
+        setLiveBalanceAccounts(refreshed.accounts);
+      }
 
-    setCopyFeedback(
-      `Berhasil copy Saldo Awal (${formatSignedCurrency(prevEndingRealisasi)}), ${
-        shouldCopyAccounts ? 'Saldo Rekening (Saldo Akhir bulan lalu), ' : ''
-      }${copiedOp.length} item Operasional & ${copiedInv.length} item Investment dari ${prevLabel}.`
-    );
-    window.setTimeout(() => setCopyFeedback(null), 4500);
+      if (copiedOp.length > 0 || copiedInv.length > 0) {
+        const okMonth = await persistMonth((prev) => ({
+          ...prev,
+          operasional: [...prev.operasional, ...copiedOp],
+          investment: [...prev.investment, ...copiedInv],
+        }));
+        if (!okMonth) {
+          showToast('error', 'Gagal menyalin item Operasional/Investment ke database.');
+          return;
+        }
+      }
+
+      setOpeningBalanceDraft(String(prevEndingRealisasi));
+      const msg = `Berhasil copy ${
+        shouldCopyAccounts
+          ? `Saldo Rekening (${formatSignedCurrency(prevEndingRealisasi)}), `
+          : ''
+      }${copiedOp.length} item Operasional & ${copiedInv.length} item Investment dari ${prevLabel}.`;
+      setCopyFeedback(msg);
+      showToast('success', msg);
+      window.setTimeout(() => setCopyFeedback(null), 4500);
+    } catch (err) {
+      console.error('[ProjectionReportView] handleCopyPreviousMonth error:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const fullErr = `Gagal: ${errMsg}`;
+      setExportError(fullErr);
+      showToast('error', fullErr);
+    }
   };
 
   // --- Share Boss Mode ---
@@ -3446,7 +3762,16 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
     );
   };
 
-  if (isLoading) {
+  const showInitialSkeleton =
+    isLoading &&
+    orders.length === 0 &&
+    clientInvoices.length === 0 &&
+    opexItems.length === 0 &&
+    investments.length === 0 &&
+    projectionManualItems.length === 0 &&
+    Object.keys(bossReportMonths).length === 0;
+
+  if (showInitialSkeleton) {
     return (
       <div className="space-y-4">
         <div className="h-14 bg-white border border-slate-200 rounded-xl animate-pulse" />
@@ -3778,7 +4103,7 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
       {/* 1. DETAIL SALDO REKENING & ENDING BALANCE (4 KOLOM SEDERHANA)     */}
       {/* ================================================================= */}
       <AccountBalanceTableCard
-        asOfDate={viewModel.asOfDate}
+        asOfDate={balanceAsOfDate}
         accounts={balanceAccountDetails}
         totalOpeningBalance={viewModel.saldoAwal}
         totalEndingBalance={viewModel.endingBalanceRealisasi}
@@ -3787,6 +4112,7 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
         onUpdateAccount={handleUpdateAccount}
         onAddAccount={handleAddAccount}
         onDeleteAccount={handleDeleteAccount}
+        onSeedDefaultAccounts={handleSeedDefaultAccounts}
         onGoToBalance={onSwitchToBalance}
       />
 
@@ -5512,7 +5838,7 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
         );
       })()}
 
-      {/* Modal 7: Tambah / Edit Item Manual Sekali Pakai (B. INVESTMENT & C. PROJECT COST) */}
+      {/* Modal 7: Tambah / Edit Item Manual Sekali Pakai (CASH IN, B. INVESTMENT & C. PROJECT COST) */}
       {projectionManualModal && (
         <div
           role="dialog"
@@ -5531,9 +5857,13 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
                   className="text-sm font-bold text-slate-900"
                 >
                   {projectionManualModal.mode === 'create'
-                    ? projectionManualModal.section === 'INVESTMENT'
+                    ? projectionManualModal.section === 'CASH_IN'
+                      ? 'Tambah Item Cash In - Projection (Sekali Pakai)'
+                      : projectionManualModal.section === 'INVESTMENT'
                       ? 'Tambah Item Investment - Projection (Sekali Pakai)'
                       : 'Tambah Item Project Cost - Projection (Sekali Pakai)'
+                    : projectionManualModal.section === 'CASH_IN'
+                    ? 'Edit Item Cash In - Projection (Sekali Pakai)'
                     : projectionManualModal.section === 'INVESTMENT'
                     ? 'Edit Item Investment - Projection (Sekali Pakai)'
                     : 'Edit Item Project Cost - Projection (Sekali Pakai)'}
@@ -5555,7 +5885,9 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
 
             <div className="p-5 space-y-3.5 text-xs sm:text-sm text-slate-700 max-h-[75vh] overflow-y-auto">
               <div className="bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2.5 text-xs text-amber-900 leading-relaxed">
-                {projectionManualModal.section === 'INVESTMENT'
+                {projectionManualModal.section === 'CASH_IN'
+                  ? 'Item Cash In ini hanya untuk Projection bulan ini, tidak akan masuk ke data Invoice Client / Investment & tidak akan muncul bulan depan kecuali ditambahkan lagi.'
+                  : projectionManualModal.section === 'INVESTMENT'
                   ? 'Item ini hanya untuk Projection bulan ini, tidak akan masuk ke data Investment & tidak akan muncul bulan depan kecuali ditambahkan lagi.'
                   : 'Hanya untuk Projection, tidak akan masuk ke data Project / Vendor / PO.'}
               </div>
@@ -5585,7 +5917,9 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
                     )
                   }
                   placeholder={
-                    projectionManualModal.section === 'INVESTMENT'
+                    projectionManualModal.section === 'CASH_IN'
+                      ? 'Contoh: Investment Aria, Said, Pemasukan Lainnya'
+                      : projectionManualModal.section === 'INVESTMENT'
                       ? 'Contoh: Biaya Tak Terduga Investment'
                       : 'Contoh: Biaya Tambahan Project / Kebutuhan Tak Terduga'
                   }
@@ -5638,6 +5972,32 @@ export const ProjectionReportView: React.FC<ProjectionReportViewProps> = ({
                   </select>
                 </div>
               </div>
+
+              {projectionManualModal.section === 'CASH_IN' &&
+                activeMonthData.accounts.length > 0 && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-800 mb-1">
+                      Rekening Tujuan <span className="text-red-600">*</span>
+                    </label>
+                    <select
+                      disabled={projectionManualModal.isSaving}
+                      value={projectionManualModal.accountId}
+                      onChange={(e) =>
+                        setProjectionManualModal((prev) =>
+                          prev ? { ...prev, accountId: e.target.value } : null
+                        )
+                      }
+                      className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:opacity-60"
+                    >
+                      {activeMonthData.accounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.name}
+                          {acc.isPrimary ? ' (Utama)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
 
               {projectionManualModal.section === 'PROJECT_COST' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

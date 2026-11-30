@@ -355,7 +355,7 @@ export const InvoicedPOView: React.FC<InvoicedPOViewProps> = ({
 
       {/* Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        {isLoading ? (
+        {isLoading && orders.length === 0 ? (
           <div className="p-6 space-y-3">
             {[1, 2, 3].map((row) => (
               <div key={row} className="h-11 bg-slate-100 rounded-lg animate-pulse" />

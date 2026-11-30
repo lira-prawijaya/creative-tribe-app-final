@@ -492,12 +492,20 @@ function sortOpex(items: OpexItem[]): OpexItem[] {
   });
 }
 
-function notifyListeners(items: OpexItem[]): void {
+let lastNotifiedSignature: string | null = null;
+
+function notifyListeners(items: OpexItem[]): boolean {
   const sorted = sortOpex(items);
+  const signature = JSON.stringify(sorted);
+  if (signature === lastNotifiedSignature) {
+    return false;
+  }
+  lastNotifiedSignature = signature;
   latestOpexItems = sorted;
   for (const listener of listeners) {
     listener(sorted);
   }
+  return true;
 }
 
 export function isOpexActiveInMonth(item: OpexItem, monthKey: string): boolean {
@@ -785,18 +793,40 @@ export function subscribeOpexItems(
   }
 
   let cancelled = false;
+  let hasDeliveredInitial = false;
+  let realtimeTimer: number | null = null;
+  let inFlight: Promise<void> | null = null;
+  let pendingRefetch = false;
 
   const fetchOpexItems = async () => {
     if (cancelled) return;
-    try {
-      const list = await getOpexItems();
-      if (cancelled) return;
-      notifyListeners(list);
-    } catch {
-      if (!cancelled) {
-        onData(latestOpexItems);
-      }
+    if (inFlight) {
+      pendingRefetch = true;
+      return inFlight;
     }
+    inFlight = (async () => {
+      try {
+        const list = await getOpexItems();
+        if (cancelled) return;
+        const changed = notifyListeners(list);
+        if (!changed && !hasDeliveredInitial) {
+          onData(latestOpexItems);
+        }
+        hasDeliveredInitial = true;
+      } catch {
+        if (!cancelled) {
+          onData(latestOpexItems);
+          hasDeliveredInitial = true;
+        }
+      } finally {
+        inFlight = null;
+        if (pendingRefetch && !cancelled) {
+          pendingRefetch = false;
+          void fetchOpexItems();
+        }
+      }
+    })();
+    return inFlight;
   };
 
   void fetchOpexItems();
@@ -807,13 +837,24 @@ export function subscribeOpexItems(
       'postgres_changes',
       { event: '*', schema: 'public', table: TABLE_NAME },
       () => {
-        void fetchOpexItems();
+        if (cancelled) return;
+        if (realtimeTimer !== null) {
+          window.clearTimeout(realtimeTimer);
+        }
+        realtimeTimer = window.setTimeout(() => {
+          realtimeTimer = null;
+          void fetchOpexItems();
+        }, 250);
       }
     )
     .subscribe();
 
   return () => {
     cancelled = true;
+    if (realtimeTimer !== null) {
+      window.clearTimeout(realtimeTimer);
+      realtimeTimer = null;
+    }
     listeners.delete(onData);
     void supabase?.removeChannel(channel);
   };
