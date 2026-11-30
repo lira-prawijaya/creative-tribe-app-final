@@ -5,6 +5,7 @@ import {
   ArrowUpDown,
   CheckCircle2,
   Copy,
+  Download,
   Eye,
   FilePlus2,
   History,
@@ -41,6 +42,7 @@ import {
   getRemainingDays,
   getTodayISODate,
 } from '../utils/format';
+import { exportClientInvoicesToExcel } from '../utils/excelExport';
 import { ClientInvoicePreviewModal } from './ClientInvoicePreviewModal';
 import { DeleteConfirmModal } from './DeleteConfirmModal';
 import { MarkClientInvoicePaidModal } from './MarkClientInvoicePaidModal';
@@ -713,6 +715,21 @@ export const ClientInvoiceListView: React.FC<ClientInvoiceListViewProps> = ({
                 Reset Filter
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => exportClientInvoicesToExcel(filteredAndSorted)}
+              disabled={filteredAndSorted.length === 0}
+              title={
+                filteredAndSorted.length === 0
+                  ? 'Tidak ada data untuk diexport'
+                  : `Export ${filteredAndSorted.length} invoice yang ditampilkan ke Excel`
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#1D6F42] hover:bg-[#155432] disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export Excel
+            </button>
 
             {permissions.create_po && (
               <button

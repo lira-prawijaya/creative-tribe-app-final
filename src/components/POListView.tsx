@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   ArrowUpDown,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   FilePlus2,
@@ -47,6 +48,7 @@ import {
   isVendorPOLunas,
   resolveVendorPOTaxDetails,
 } from '../utils/format';
+import { exportPurchaseOrdersToExcel } from '../utils/excelExport';
 import {
   CancelVendorInvoiceModal,
   CancelVendorPOTargetStatus,
@@ -640,6 +642,32 @@ export const POListView: React.FC<POListViewProps> = ({
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 Reset Filter
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => exportPurchaseOrdersToExcel(filteredAndSortedOrders)}
+              disabled={filteredAndSortedOrders.length === 0}
+              title={
+                filteredAndSortedOrders.length === 0
+                  ? 'Tidak ada data untuk diexport'
+                  : `Export ${filteredAndSortedOrders.length} PO yang ditampilkan ke Excel`
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#1D6F42] hover:bg-[#155432] disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export Excel
+            </button>
+
+            {permissions.create_po && (
+              <button
+                type="button"
+                onClick={onCreateNew}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FilePlus2 className="w-3.5 h-3.5" />
+                Buat PO
               </button>
             )}
           </div>
